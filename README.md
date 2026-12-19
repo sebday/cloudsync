@@ -1,6 +1,6 @@
 # CloudSync
 
-rclone-backed Google Drive sync for this machine. The EvoShell panel lives in `~/Projects/hyprdots/evoshell/modules/cloudsync`.
+rclone-backed Google Drive sync for this machine.
 
 ![CloudSync panel](preview.png)
 
