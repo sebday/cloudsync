@@ -102,7 +102,10 @@ func SetPaused(value bool) error {
 }
 
 func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string) Status {
-	cfg, _ := EnsureConfig()
+	cfg, err := EnsureConfig()
+	if err != nil {
+		return EmptyStatus(err.Error())
+	}
 	remotes := map[string]bool{}
 	if RcloneAvailable() {
 		for _, name := range ListRemotes() {
@@ -207,7 +210,10 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 }
 
 func EnrichStatus(payload Status) Status {
-	cfg, _ := LoadConfig()
+	cfg, err := LoadConfig()
+	if err != nil {
+		return payload
+	}
 	for i, account := range payload.Accounts {
 		id, _ := account["id"].(string)
 		pair := PairByID(cfg, id)

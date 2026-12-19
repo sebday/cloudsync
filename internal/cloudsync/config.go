@@ -52,7 +52,7 @@ func LoadConfig() (Config, error) {
 		if os.IsNotExist(err) {
 			return cfg, nil
 		}
-		return cfg, nil
+		return cfg, err
 	}
 	if raw.IntervalSec > 0 {
 		cfg.IntervalSec = raw.IntervalSec

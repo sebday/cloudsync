@@ -79,3 +79,90 @@ func TestRemoteSpec(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestLoadConfigRejectsInvalidJSON(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	if err := os.WriteFile(ConfigFile(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("expected invalid config to fail")
+	}
+}
+
+func TestFiltersChangedAfterSave(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pair := Pair{ID: "home"}
+	if FiltersChanged(pair) {
+		t.Fatal("missing hash should not force a resync")
+	}
+	if err := SaveFiltersHash(pair); err != nil {
+		t.Fatal(err)
+	}
+	if FiltersChanged(pair) {
+		t.Fatal("saved hash should match")
+	}
+	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters+"\n- /Videos/**\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !FiltersChanged(pair) {
+		t.Fatal("filter edit should require a resync")
+	}
+}
+
+func TestWalkLocalTotalsSkipsExcludedRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(root+"/Keep", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root+"/Videos", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/Keep/a.txt", []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/Videos/b.txt", []byte("skip-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, nbytes := WalkLocalTotals(root, []string{"Videos"})
+	if files != 1 || nbytes != 4 {
+		t.Fatalf("got files=%d bytes=%d", files, nbytes)
+	}
+}
+
+func TestExcludedPath(t *testing.T) {
+	pair := Pair{Exclude: []string{"Videos"}}
+	if !excludedPath(pair, "Videos/TV/show.mkv") || excludedPath(pair, "Music/a.mp3") {
+		t.Fatal("exclude should apply to the root folder only")
+	}
+}
+
+func TestSetRcloneRemoteKeys(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	raw := "[gdrive-home]\ntype = drive\ntoken = keep\n\n[gdrive-work]\ntype = drive\n"
+	if err := os.WriteFile(RcloneConfigFile(), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := setRcloneRemoteKeys("gdrive-home", map[string]string{"client_id": "id", "client_secret": "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(RcloneConfigFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "token = keep") || !strings.Contains(text, "client_id = id") || !strings.Contains(text, "[gdrive-work]") {
+		t.Fatalf("unexpected config:\n%s", text)
+	}
+	if strings.Contains(text, "client_secret = secret\n\n[gdrive-work]") == false && !strings.Contains(text, "client_secret = secret") {
+		t.Fatalf("secret was not written")
+	}
+}

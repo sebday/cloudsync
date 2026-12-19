@@ -38,7 +38,12 @@ func shortcutPayload(fileID, email string) string {
 }
 
 func listGoogleDocs(pair Pair) ([]googleDoc, error) {
-	stdout, stderr, code, err := runRclone(300*time.Second, "lsjson", RemoteSpec(pair), "--recursive", "--files-only", "-M")
+	args := []string{"lsjson", RemoteSpec(pair), "--recursive", "--files-only", "-M"}
+	for _, name := range pair.Exclude {
+		escaped := escapeFilter(name)
+		args = append(args, "--exclude", "/"+escaped+"/**", "--exclude", "/"+escaped)
+	}
+	stdout, stderr, code, err := runRclone(300*time.Second, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +88,9 @@ func RefreshShortcuts(pair Pair) (int, error) {
 	wanted := map[string]bool{}
 	written := 0
 	for _, doc := range docs {
+		if excludedPath(pair, doc.Path) {
+			continue
+		}
 		ext := mimeExt[doc.Mime]
 		target := filepath.Join(pair.Local, doc.Path)
 		if !shortcutExts[strings.ToLower(filepath.Ext(target))] {
@@ -111,7 +119,10 @@ func RefreshShortcuts(pair Pair) (int, error) {
 			return nil
 		}
 		if d.IsDir() {
-			if d.Name() == ".Trash-1000" {
+			if d.Name() == ".Trash-1000" || d.Name() == ".insync" {
+				return filepath.SkipDir
+			}
+			if path != pair.Local && filepath.Dir(path) == pair.Local && excluded(pair, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

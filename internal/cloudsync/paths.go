@@ -44,15 +44,18 @@ func PauseFile() string        { return filepath.Join(StateDir(), "paused") }
 func PairPauseFile(pairID string) string {
 	return filepath.Join(StateDir(), "paused-"+pairID)
 }
-func PIDFile() string          { return filepath.Join(StateDir(), "cloudsyncd.pid") }
-func LogFile() string          { return filepath.Join(StateDir(), "cloudsync.log") }
-func RecentFile() string       { return filepath.Join(StateDir(), "recent.json") }
-func TotalsFile() string       { return filepath.Join(StateDir(), "totals.json") }
-func BootstrapFile() string    { return filepath.Join(StateDir(), "bootstrapped.json") }
-func QuotaFile() string        { return filepath.Join(StateDir(), "quota.json") }
-func TransferLogFile() string  { return filepath.Join(StateDir(), "transfers.log") }
+func PIDFile() string         { return filepath.Join(StateDir(), "cloudsyncd.pid") }
+func LogFile() string         { return filepath.Join(StateDir(), "cloudsync.log") }
+func RecentFile() string      { return filepath.Join(StateDir(), "recent.json") }
+func TotalsFile() string      { return filepath.Join(StateDir(), "totals.json") }
+func BootstrapFile() string   { return filepath.Join(StateDir(), "bootstrapped.json") }
+func QuotaFile() string       { return filepath.Join(StateDir(), "quota.json") }
+func TransferLogFile() string { return filepath.Join(StateDir(), "transfers.log") }
 func PairFiltersFile(pairID string) string {
 	return filepath.Join(ConfigDir(), "filters-"+pairID+".txt")
+}
+func PairFiltersHashFile(pairID string) string {
+	return filepath.Join(StateDir(), "filters-"+pairID+".sha256")
 }
 
 type Pair struct {

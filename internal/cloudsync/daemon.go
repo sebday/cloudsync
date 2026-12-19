@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,6 +19,7 @@ var (
 	currentMu   sync.Mutex
 	currentProc *exec.Cmd
 	currentPair string
+	currentDone chan struct{}
 )
 
 func logLine(message string) {
@@ -46,7 +48,7 @@ func updateTotals(cfg Config) {
 	files := 0
 	var nbytes int64
 	for _, pair := range cfg.Pairs {
-		count, size := WalkLocalTotals(pair.Local)
+		count, size := WalkLocalTotals(pair.Local, pair.Exclude)
 		files += count
 		nbytes += size
 	}
@@ -78,23 +80,40 @@ func CurrentPair() string {
 func StopCurrent() {
 	currentMu.Lock()
 	proc := currentProc
+	done := currentDone
 	currentMu.Unlock()
 	if proc == nil || proc.Process == nil {
 		return
 	}
 	_ = proc.Process.Signal(syscall.SIGTERM)
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if proc.ProcessState != nil {
-			return
+	if done == nil {
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if proc.Process.Signal(syscall.Signal(0)) != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		time.Sleep(100 * time.Millisecond)
+		_ = proc.Process.Kill()
+		return
 	}
-	_ = proc.Process.Kill()
+	select {
+	case <-done:
+		return
+	case <-time.After(8 * time.Second):
+		_ = proc.Process.Kill()
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 func runPair(pair Pair, filesOut *[]map[string]any) string {
-	if err := EnsureCheckFiles(pair); err != nil {
+	if bisyncRunning() {
+		return "a CloudSync bisync is already running"
+	}
+	if err := EnsureCheckFiles(pair, true); err != nil {
 		return err.Error()
 	}
 	if len(pair.Exclude) > 0 {
@@ -102,7 +121,7 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 			return err.Error()
 		}
 	}
-	cmd := rcloneCmd(BisyncArgs(pair, false, pair.NeedsResync)...)
+	cmd := rcloneCmd(BisyncArgs(pair, false, pair.NeedsResync || FiltersChanged(pair))...)
 	logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if logErr == nil {
 		defer logFile.Close()
@@ -115,10 +134,15 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 	if err := cmd.Start(); err != nil {
 		return err.Error()
 	}
+	done := make(chan struct{})
 	currentMu.Lock()
 	currentProc = cmd
 	currentPair = pair.ID
+	currentDone = done
 	currentMu.Unlock()
+
+	watchDone := make(chan struct{})
+	go watchPairStop(pair.ID, watchDone)
 
 	errors := []string{}
 	scanner := bufio.NewScanner(stderr)
@@ -162,12 +186,15 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 			code = 1
 		}
 	}
+	close(watchDone)
+	close(done)
 	currentMu.Lock()
 	currentProc = nil
 	currentPair = ""
+	currentDone = nil
 	currentMu.Unlock()
 	*filesOut = nil
-	if Paused() {
+	if Paused() || PairPaused(pair.ID) {
 		return ""
 	}
 	if code == 0 {
@@ -175,6 +202,7 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 			logLine(fmt.Sprintf("docs refresh failed for %s: %v", pair.ID, err))
 		}
 		_ = ClearNeedsResync(pair.ID)
+		_ = SaveFiltersHash(pair)
 		return ""
 	}
 	if code == 7 {
@@ -221,7 +249,15 @@ func Loop() error {
 		default:
 		}
 
-		cfg, _ = EnsureConfig()
+		cfg, err = EnsureConfig()
+		if err != nil {
+			_ = SaveStatus(EmptyStatus(err.Error()))
+			if waitOrStop(5 * time.Second) {
+				continue
+			}
+			_ = os.Remove(PIDFile())
+			return nil
+		}
 		errors := []string{}
 		files := []map[string]any{}
 		if Paused() {
@@ -286,6 +322,25 @@ func Loop() error {
 	}
 }
 
+func watchPairStop(pairID string, watchDone <-chan struct{}) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-watchDone:
+			return
+		case <-stopCh:
+			StopCurrent()
+			return
+		case <-ticker.C:
+			if Paused() || PairPaused(pairID) {
+				StopCurrent()
+				return
+			}
+		}
+	}
+}
+
 func waitOrStop(d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -319,5 +374,13 @@ func DaemonRunning() bool {
 	if err != nil {
 		return false
 	}
-	return proc.Signal(syscall.Signal(0)) == nil
+	if proc.Signal(syscall.Signal(0)) != nil {
+		return false
+	}
+	rawCmd, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return false
+	}
+	cmdline := strings.ReplaceAll(string(rawCmd), "\x00", " ")
+	return strings.Contains(cmdline, "cloudsync") && strings.Contains(cmdline, "daemon")
 }

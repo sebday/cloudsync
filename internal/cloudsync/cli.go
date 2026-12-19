@@ -186,7 +186,6 @@ func cmdPause(pairID string) (int, error) {
 		if err := SetPaused(true); err != nil {
 			return 1, err
 		}
-		StopCurrent()
 		_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
 		fmt.Println("paused")
 		return 0, nil
@@ -200,9 +199,6 @@ func cmdPause(pairID string) (int, error) {
 	}
 	if err := SetPairPaused(pairID, true); err != nil {
 		return 1, err
-	}
-	if CurrentPair() == pairID {
-		StopCurrent()
 	}
 	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
 	fmt.Println("paused")
@@ -274,7 +270,10 @@ func cmdSetClient(clientID, clientSecret string) (int, error) {
 }
 
 func printBisync(pair Pair, dryRun, resync bool) (int, error) {
-	if err := EnsureCheckFiles(pair); err != nil {
+	if bisyncRunning() {
+		return 1, fmt.Errorf("a CloudSync bisync is already running")
+	}
+	if err := EnsureCheckFiles(pair, !dryRun); err != nil {
 		return 1, err
 	}
 	if len(pair.Exclude) > 0 {
@@ -282,7 +281,7 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 			return 1, err
 		}
 	}
-	cmd := rcloneCmd(BisyncArgs(pair, dryRun, resync || pair.NeedsResync)...)
+	cmd := rcloneCmd(BisyncArgs(pair, dryRun, resync || pair.NeedsResync || FiltersChanged(pair))...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if !dryRun {
@@ -294,6 +293,10 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 	}
 	err := cmd.Run()
 	if err == nil {
+		if !dryRun {
+			_ = ClearNeedsResync(pair.ID)
+			_ = SaveFiltersHash(pair)
+		}
 		return 0, nil
 	}
 	if exit, ok := err.(*exec.ExitError); ok {
@@ -308,12 +311,15 @@ func selectedPairs(cfg Config, pairID string) ([]Pair, error) {
 	}
 	pair := PairByID(cfg, pairID)
 	if pair == nil {
-		return nil, fmt.Errorf("unknown pair")
+		return nil, fmt.Errorf("unknown pair: %s", pairID)
 	}
 	return []Pair{*pair}, nil
 }
 
 func cmdDryRun(pairID string) (int, error) {
+	if DaemonRunning() || bisyncRunning() {
+		return 1, fmt.Errorf("stop CloudSync sync before a dry-run")
+	}
 	cfg, err := EnsureConfig()
 	if err != nil {
 		return 1, err
@@ -345,6 +351,12 @@ func cmdBootstrap(pairID string, force bool) (int, error) {
 	if InsyncRunning() && !force {
 		return 1, fmt.Errorf("Insync is still running. Stop it first, or pass --force.")
 	}
+	if DaemonRunning() {
+		return 1, fmt.Errorf("stop the CloudSync daemon before bootstrap")
+	}
+	if bisyncRunning() {
+		return 1, fmt.Errorf("a CloudSync bisync is already running")
+	}
 	cfg, err := EnsureConfig()
 	if err != nil {
 		return 1, err
@@ -371,7 +383,6 @@ func cmdBootstrap(pairID string, force bool) (int, error) {
 		if err := MarkBootstrapped(pair.ID); err != nil {
 			return 1, err
 		}
-		_ = ClearNeedsResync(pair.ID)
 	}
 	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
 	fmt.Println("bootstrapped")
@@ -381,6 +392,9 @@ func cmdBootstrap(pairID string, force bool) (int, error) {
 func cmdSync(pairID string) (int, error) {
 	if InsyncRunning() {
 		return 1, fmt.Errorf("Insync is still running")
+	}
+	if DaemonRunning() || bisyncRunning() {
+		return 1, fmt.Errorf("stop CloudSync sync before a manual sync")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -392,6 +406,16 @@ func cmdSync(pairID string) (int, error) {
 	}
 	code := 0
 	for _, pair := range pairs {
+		if !Bootstrapped(pair.ID) {
+			fmt.Fprintf(os.Stderr, "%s: run cloudsync bootstrap before live sync\n", pair.ID)
+			code = 1
+			continue
+		}
+		if !RemoteReady(pair) {
+			fmt.Fprintf(os.Stderr, "%s: not signed in\n", pair.ID)
+			code = 1
+			continue
+		}
 		rc, err := printBisync(pair, false, pair.NeedsResync)
 		if err != nil {
 			return 1, err
@@ -400,7 +424,9 @@ func cmdSync(pairID string) (int, error) {
 			code = rc
 			continue
 		}
-		_ = ClearNeedsResync(pair.ID)
+		if _, err := RefreshShortcuts(pair); err != nil {
+			fmt.Fprintf(os.Stderr, "docs refresh: %v\n", err)
+		}
 	}
 	return code, nil
 }
@@ -462,7 +488,10 @@ func cmdOpen(pairID string) (int, error) {
 		pair = &cfg.Pairs[0]
 	}
 	if pair == nil {
-		return 1, nil
+		if pairID != "" {
+			return 1, fmt.Errorf("unknown pair: %s", pairID)
+		}
+		return 1, fmt.Errorf("no pair configured")
 	}
 	return 0, openLocalFolder(pair.Local)
 }

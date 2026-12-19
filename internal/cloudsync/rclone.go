@@ -108,9 +108,10 @@ func BisyncArgs(pair Pair, dryRun, resync bool) []string {
 	return args
 }
 
-func EnsureCheckFiles(pair Pair) error {
-	if err := os.MkdirAll(pair.Local, 0o755); err != nil {
-		return err
+func EnsureCheckFiles(pair Pair, upload bool) error {
+	st, err := os.Stat(pair.Local)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("%s is not mounted", pair.Local)
 	}
 	marker := filepath.Join(pair.Local, "RCLONE_TEST")
 	if _, err := os.Stat(marker); os.IsNotExist(err) {
@@ -120,6 +121,9 @@ func EnsureCheckFiles(pair Pair) error {
 	}
 	stdout, _, code, err := runRclone(30*time.Second, "lsf", RemoteSpec(pair), "--include", "RCLONE_TEST")
 	if err == nil && code == 0 && strings.Contains(stdout, "RCLONE_TEST") {
+		return nil
+	}
+	if !upload {
 		return nil
 	}
 	tmp := filepath.Join(pair.Local, ".cloudsync-rclone-test")
@@ -169,26 +173,34 @@ func CreateDriveRemote(name, clientID, clientSecret string) error {
 	if exists {
 		args = append(args, "config_refresh_token", "false")
 	}
-	if clientID != "" {
-		args = append(args, "client_id", clientID)
-	}
-	if clientSecret != "" {
-		args = append(args, "client_secret", clientSecret)
-	}
 	cmd := rcloneCmd(args...)
 	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.Env = os.Environ()
+	if clientID != "" {
+		cmd.Env = append(cmd.Env, "RCLONE_DRIVE_CLIENT_ID="+clientID)
+	}
+	if clientSecret != "" {
+		cmd.Env = append(cmd.Env, "RCLONE_DRIVE_CLIENT_SECRET="+clientSecret)
+	}
 	err := cmd.Run()
 	if err != nil && !remoteAuthorized(name) {
 		return RcloneError{Message: "Google Drive sign-in failed"}
+	}
+	if err := saveRemoteClient(name, clientID, clientSecret); err != nil && remoteAuthorized(name) {
+		return err
 	}
 	if exists && !remoteAuthorized(name) {
 		reconnect := rcloneCmd("config", "reconnect", name+":")
 		reconnect.Stdout = os.Stdout
 		reconnect.Stderr = os.Stderr
+		reconnect.Env = cmd.Env
 		if err := reconnect.Run(); err != nil && !remoteAuthorized(name) {
 			return RcloneError{Message: "Google Drive sign-in failed"}
+		}
+		if err := saveRemoteClient(name, clientID, clientSecret); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -244,10 +256,12 @@ func TransferringFiles(stats map[string]any, pair Pair) []map[string]any {
 	return out
 }
 
-func WalkLocalTotals(local string) (int, int64) {
+func WalkLocalTotals(local string, exclude []string) (int, int64) {
 	skipExt := map[string]bool{
 		".gdoc": true, ".gsheet": true, ".gslides": true, ".gdraw": true, ".gform": true, ".gdsheet": true,
+		".gddoc": true, ".gdslides": true, ".gdlink": true, ".gdform": true, ".gmap": true, ".gsite": true,
 	}
+	pair := Pair{Local: local, Exclude: exclude}
 	files := 0
 	var nbytes int64
 	_ = filepath.WalkDir(local, func(path string, d os.DirEntry, err error) error {
@@ -256,12 +270,15 @@ func WalkLocalTotals(local string) (int, int64) {
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".Trash-1000" || name == ".insync" {
+			if name == ".Trash-1000" || strings.HasPrefix(name, ".Trash-") || name == ".insync" {
+				return filepath.SkipDir
+			}
+			if path != local && filepath.Dir(path) == local && excluded(pair, name) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.Name() == "RCLONE_TEST" {
+		if d.Name() == "RCLONE_TEST" || d.Name() == ".DS_Store" || strings.HasPrefix(d.Name(), "~$") {
 			return nil
 		}
 		if skipExt[strings.ToLower(filepath.Ext(d.Name()))] {
@@ -276,6 +293,78 @@ func WalkLocalTotals(local string) (int, int64) {
 		return nil
 	})
 	return files, nbytes
+}
+
+func saveRemoteClient(remote, clientID, clientSecret string) error {
+	if clientID == "" && clientSecret == "" {
+		return nil
+	}
+	values := map[string]string{}
+	if clientID != "" {
+		values["client_id"] = clientID
+	}
+	if clientSecret != "" {
+		values["client_secret"] = clientSecret
+	}
+	return setRcloneRemoteKeys(remote, values)
+}
+
+func setRcloneRemoteKeys(remote string, values map[string]string) error {
+	path := RcloneConfigFile()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	section := ""
+	seen := map[string]bool{}
+	found := false
+	out := make([]string, 0, len(lines)+len(values))
+	flushMissing := func() {
+		if section != remote {
+			return
+		}
+		for key, value := range values {
+			if !seen[key] {
+				out = append(out, key+" = "+value)
+				seen[key] = true
+			}
+		}
+	}
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			flushMissing()
+			section = strings.TrimSuffix(strings.TrimPrefix(trim, "["), "]")
+			seen = map[string]bool{}
+			if section == remote {
+				found = true
+			}
+			out = append(out, line)
+			continue
+		}
+		if section == remote {
+			key := strings.TrimSpace(strings.SplitN(trim, "=", 2)[0])
+			if _, ok := values[key]; ok && strings.Contains(trim, "=") {
+				out = append(out, key+" = "+values[key])
+				seen[key] = true
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	flushMissing()
+	if !found {
+		return fmt.Errorf("rclone remote %s is missing", remote)
+	}
+	text := strings.Join(out, "\n")
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 func lastLine(text string) string {

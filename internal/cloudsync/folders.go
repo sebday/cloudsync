@@ -1,6 +1,8 @@
 package cloudsync
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,6 +30,50 @@ func excluded(pair Pair, name string) bool {
 		}
 	}
 	return false
+}
+
+func excludedPath(pair Pair, rel string) bool {
+	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	if rel == "" {
+		return false
+	}
+	root := rel
+	if i := strings.Index(rel, "/"); i >= 0 {
+		root = rel[:i]
+	}
+	return excluded(pair, root)
+}
+
+func filtersDigest(pair Pair) (string, error) {
+	raw, err := os.ReadFile(FiltersFor(pair))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func FiltersChanged(pair Pair) bool {
+	digest, err := filtersDigest(pair)
+	if err != nil {
+		return false
+	}
+	saved, err := os.ReadFile(PairFiltersHashFile(pair.ID))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(saved)) != digest
+}
+
+func SaveFiltersHash(pair Pair) error {
+	digest, err := filtersDigest(pair)
+	if err != nil {
+		return err
+	}
+	if err := EnsureDir(StateDir()); err != nil {
+		return err
+	}
+	return os.WriteFile(PairFiltersHashFile(pair.ID), []byte(digest+"\n"), 0o600)
 }
 
 func escapeFilter(name string) string {
