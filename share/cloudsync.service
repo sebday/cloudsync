@@ -1,0 +1,14 @@
+[Unit]
+Description=CloudSync rclone daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/Projects/cloudsync/bin/cloudsync daemon
+Restart=on-failure
+RestartSec=5
+Environment=PATH=%h/.local/bin:/usr/bin
+
+[Install]
+WantedBy=default.target

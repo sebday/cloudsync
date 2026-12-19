@@ -1,0 +1,7 @@
+bin/cloudsync
+*.qmlc
+*.jsc
+config.json
+rclone.conf
+google-oauth-client.json
+client_secret*.json
