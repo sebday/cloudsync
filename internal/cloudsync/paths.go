@@ -82,7 +82,7 @@ func DefaultPairs() []Pair {
 			Email:    "sebday@gmail.com",
 			Provider: "Google Drive",
 			Remote:   "gdrive-home",
-			Local:    "/mnt/googlehome",
+			Local:    "/mnt/internal",
 		},
 		{
 			ID:       "work",

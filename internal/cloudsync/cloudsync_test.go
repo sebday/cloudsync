@@ -23,7 +23,7 @@ func TestBisyncArgs(t *testing.T) {
 	args := strings.Join(BisyncArgs(pair, true, true), " ")
 	for _, needle := range []string{
 		"bisync",
-		"/mnt/googlehome",
+		"/mnt/internal",
 		"gdrive-home:",
 		"--filters-file",
 		"--check-access",
