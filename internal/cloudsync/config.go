@@ -88,9 +88,10 @@ func LoadConfig() (Config, error) {
 			Provider:    provider,
 			Remote:      remote,
 			RemotePath:  item.RemotePath,
-			Local:       expandHome(local),
-			Exclude:     cleanExclude(item.Exclude),
-			NeedsResync: item.NeedsResync,
+			Local:        expandHome(local),
+			Exclude:      cleanExclude(item.Exclude),
+			FolderLocals: cleanFolderLocals(item.FolderLocals),
+			NeedsResync:  item.NeedsResync,
 		})
 	}
 	if len(cleaned) > 0 {
@@ -101,6 +102,25 @@ func LoadConfig() (Config, error) {
 
 func SaveConfig(cfg Config) error {
 	return WriteJSON(ConfigFile(), cfg)
+}
+
+func cleanFolderLocals(locals map[string]string) map[string]string {
+	if len(locals) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for name, path := range locals {
+		name = strings.TrimSpace(name)
+		path = strings.TrimSpace(expandHome(path))
+		if name == "" || strings.Contains(name, "/") || name == "." || name == ".." || path == "" {
+			continue
+		}
+		out[name] = path
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cleanExclude(names []string) []string {

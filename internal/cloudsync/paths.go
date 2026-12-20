@@ -57,6 +57,9 @@ func PairFiltersFile(pairID string) string {
 func PairFiltersHashFile(pairID string) string {
 	return filepath.Join(StateDir(), "filters-"+pairID+".sha256")
 }
+func FolderSyncFile(pairID, folder string) string {
+	return filepath.Join(StateDir(), "folder-synced-"+pairID+"-"+folder)
+}
 
 type Pair struct {
 	ID          string   `json:"id"`
@@ -65,9 +68,10 @@ type Pair struct {
 	Provider    string   `json:"provider"`
 	Remote      string   `json:"remote"`
 	RemotePath  string   `json:"remotePath"`
-	Local       string   `json:"local"`
-	Exclude     []string `json:"exclude,omitempty"`
-	NeedsResync bool     `json:"needsResync,omitempty"`
+	Local        string            `json:"local"`
+	Exclude      []string          `json:"exclude,omitempty"`
+	FolderLocals map[string]string `json:"folderLocals,omitempty"`
+	NeedsResync  bool              `json:"needsResync,omitempty"`
 }
 
 func DefaultPairs() []Pair {

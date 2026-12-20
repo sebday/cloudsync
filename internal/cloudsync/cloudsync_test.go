@@ -2,6 +2,7 @@ package cloudsync
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -135,6 +136,138 @@ func TestWalkLocalTotalsSkipsExcludedRoot(t *testing.T) {
 	if files != 1 || nbytes != 4 {
 		t.Fatalf("got files=%d bytes=%d", files, nbytes)
 	}
+}
+
+func TestFolderRemoteSpec(t *testing.T) {
+	pair := Pair{Remote: "gdrive-home"}
+	if got := FolderRemoteSpec(pair, "Videos"); got != "gdrive-home:Videos" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestRelocatedFolderExcludedFromMainFilters(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pair := Pair{ID: "home", Remote: "gdrive-home", Local: "/mnt/googlehome", FolderLocals: map[string]string{"Videos": "/mnt/external/Videos"}}
+	if err := WritePairFilters(pair); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(PairFiltersFile("home"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "- /Videos/**") || !strings.Contains(text, "- /Videos\n") {
+		t.Fatalf("relocated folder missing from main filters: %s", text)
+	}
+	sides := SyncSides(pair)
+	if len(sides) != 2 || sides[1].Local != "/mnt/external/Videos" || sides[1].Remote != "gdrive-home:Videos" {
+		t.Fatalf("unexpected sides: %+v", sides)
+	}
+}
+
+func TestSetFolderLocationLinksWithoutMovingFiles(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	local := filepathJoin(root, "home")
+	dest := filepathJoin(root, "external", "Videos")
+	if err := os.MkdirAll(filepathJoin(local, "Videos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepathJoin(root, "external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepathJoin(local, "Videos", "clip.txt"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Pairs: []Pair{{ID: "home", Local: local, Remote: "gdrive-home"}}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetFolderLocation("home", "Videos", dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepathJoin(local, "Videos", "clip.txt")); err != nil {
+		t.Fatal("source folder should stay in place")
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatal("linked folder should exist")
+	}
+	if _, err := os.Stat(filepathJoin(dest, "clip.txt")); !os.IsNotExist(err) {
+		t.Fatal("source files should not be copied to the new location")
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pairs[0].FolderLocals["Videos"] != dest {
+		t.Fatalf("location not saved: %+v", loaded.Pairs[0].FolderLocals)
+	}
+	if err := SetFolderLocation("home", "Videos", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepathJoin(local, "Videos", "clip.txt")); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pairs[0].FolderLocals["Videos"] != "" {
+		t.Fatalf("root location not restored: %+v", loaded.Pairs[0].FolderLocals)
+	}
+}
+
+func TestSetFolderLocationAllowsOccupiedDestination(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	local := filepathJoin(root, "home")
+	dest := filepathJoin(root, "external", "Videos")
+	if err := os.MkdirAll(filepathJoin(local, "Videos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepathJoin(local, "Videos", "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepathJoin(dest, "b.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Pairs: []Pair{{ID: "home", Local: local, Remote: "gdrive-home"}}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetFolderLocation("home", "Videos", dest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepathJoin(local, "Videos", "a.txt")); err != nil {
+		t.Fatal("source file was moved")
+	}
+	if _, err := os.Stat(filepathJoin(dest, "b.txt")); err != nil {
+		t.Fatal("destination file was changed")
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pairs[0].FolderLocals["Videos"] != dest {
+		t.Fatalf("location not saved: %+v", loaded.Pairs[0].FolderLocals)
+	}
+}
+
+func filepathJoin(parts ...string) string {
+	return filepath.Join(parts...)
 }
 
 func TestExcludedPath(t *testing.T) {

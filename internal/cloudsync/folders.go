@@ -44,6 +44,79 @@ func excludedPath(pair Pair, rel string) bool {
 	return excluded(pair, root)
 }
 
+func validFolderName(name string) bool {
+	name = strings.TrimSpace(name)
+	return name != "" && !strings.Contains(name, "/") && name != "." && name != ".."
+}
+
+func DefaultFolderLocal(pair Pair, folder string) string {
+	return filepath.Join(pair.Local, folder)
+}
+
+func FolderLocal(pair Pair, folder string) string {
+	if pair.FolderLocals != nil {
+		if path := strings.TrimSpace(pair.FolderLocals[folder]); path != "" {
+			return path
+		}
+	}
+	return DefaultFolderLocal(pair, folder)
+}
+
+func relocated(pair Pair, folder string) bool {
+	return FolderLocal(pair, folder) != DefaultFolderLocal(pair, folder)
+}
+
+func skippedRoot(pair Pair, name string) bool {
+	return excluded(pair, name) || relocated(pair, name)
+}
+
+func pairFilterNames(pair Pair) []string {
+	names := append([]string{}, pair.Exclude...)
+	for folder := range pair.FolderLocals {
+		names = append(names, folder)
+	}
+	return cleanExclude(names)
+}
+
+func relocatedFolders(pair Pair) []string {
+	names := make([]string, 0, len(pair.FolderLocals))
+	for folder := range pair.FolderLocals {
+		if relocated(pair, folder) {
+			names = append(names, folder)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func FolderRemoteSpec(pair Pair, folder string) string {
+	base := strings.TrimSuffix(RemoteSpec(pair), ":")
+	path := strings.Trim(pair.RemotePath, "/")
+	if path != "" {
+		return pair.Remote + ":" + path + "/" + folder
+	}
+	if strings.HasSuffix(RemoteSpec(pair), ":") {
+		return pair.Remote + ":" + folder
+	}
+	return base + "/" + folder
+}
+
+func FolderSynced(pairID, folder string) bool {
+	_, err := os.Stat(FolderSyncFile(pairID, folder))
+	return err == nil
+}
+
+func MarkFolderSynced(pairID, folder string) error {
+	if err := EnsureDir(StateDir()); err != nil {
+		return err
+	}
+	return os.WriteFile(FolderSyncFile(pairID, folder), []byte(fmt.Sprintf("%d\n", Now())), 0o600)
+}
+
+func ClearFolderSynced(pairID, folder string) {
+	_ = os.Remove(FolderSyncFile(pairID, folder))
+}
+
 func filtersDigest(pair Pair) (string, error) {
 	raw, err := os.ReadFile(FiltersFor(pair))
 	if err != nil {
@@ -90,7 +163,7 @@ func escapeFilter(name string) string {
 }
 
 func FiltersFor(pair Pair) string {
-	if len(pair.Exclude) == 0 {
+	if len(pairFilterNames(pair)) == 0 {
 		return FiltersFile()
 	}
 	path := PairFiltersFile(pair.ID)
@@ -108,7 +181,7 @@ func WritePairFilters(pair Pair) error {
 	if len(base) > 0 && base[len(base)-1] != '\n' {
 		b.WriteByte('\n')
 	}
-	names := append([]string{}, pair.Exclude...)
+	names := pairFilterNames(pair)
 	sort.Strings(names)
 	for _, name := range names {
 		escaped := escapeFilter(name)
@@ -159,7 +232,134 @@ func SetFolderIncluded(pairID, folder string, included bool) error {
 	if err := SaveConfig(cfg); err != nil {
 		return err
 	}
-	if len(pair.Exclude) > 0 {
+	if len(pairFilterNames(*pair)) > 0 {
+		return WritePairFilters(*pair)
+	}
+	return nil
+}
+
+func cleanFolderPath(path string) (string, error) {
+	path = strings.TrimSpace(expandHome(path))
+	if path == "" || !filepath.IsAbs(path) {
+		return "", fmt.Errorf("folder path must be absolute")
+	}
+	path = filepath.Clean(path)
+	if path == "/" {
+		return "", fmt.Errorf("invalid folder path")
+	}
+	return path, nil
+}
+
+func pathInside(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func ensureFolderLocation(dest string) error {
+	if st, err := os.Stat(dest); err == nil {
+		if !st.IsDir() {
+			return fmt.Errorf("%s is not a folder", dest)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.MkdirAll(dest, 0o755)
+}
+
+func validateFolderLocation(cfg Config, pair Pair, folder, dest string) error {
+	if dest == DefaultFolderLocal(pair, folder) {
+		return nil
+	}
+	if dest == pair.Local || pathInside(dest, pair.Local) {
+		return fmt.Errorf("folder path cannot replace the account folder")
+	}
+	if pathInside(pair.Local, dest) {
+		return fmt.Errorf("%s must stay outside %s", folder, pair.Local)
+	}
+	for _, other := range cfg.Pairs {
+		if other.Local == dest || pathInside(dest, other.Local) || pathInside(other.Local, dest) {
+			return fmt.Errorf("%s overlaps %s", dest, other.Local)
+		}
+	}
+	for name, path := range pair.FolderLocals {
+		if name == folder {
+			continue
+		}
+		if path == dest || pathInside(path, dest) || pathInside(dest, path) {
+			return fmt.Errorf("%s overlaps %s", dest, path)
+		}
+	}
+	if st, err := os.Stat(dest); err == nil {
+		if !st.IsDir() {
+			return fmt.Errorf("%s is not a folder", dest)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	parent := filepath.Dir(dest)
+	if st, err := os.Stat(parent); err != nil || !st.IsDir() {
+		return fmt.Errorf("%s is not available", parent)
+	}
+	return nil
+}
+
+func SetFolderLocation(pairID, folder, dest string) error {
+	folder = strings.TrimSpace(folder)
+	if !validFolderName(folder) {
+		return fmt.Errorf("invalid folder")
+	}
+	if bisyncRunning() {
+		return fmt.Errorf("stop CloudSync sync before changing a folder location")
+	}
+	cfg, err := EnsureConfig()
+	if err != nil {
+		return err
+	}
+	pair := PairByID(cfg, pairID)
+	if pair == nil {
+		return fmt.Errorf("unknown pair: %s", pairID)
+	}
+	dest = strings.TrimSpace(dest)
+	if dest == "" || strings.EqualFold(dest, "default") {
+		dest = DefaultFolderLocal(*pair, folder)
+	} else {
+		dest, err = cleanFolderPath(dest)
+		if err != nil {
+			return err
+		}
+	}
+	current := FolderLocal(*pair, folder)
+	if dest == current {
+		return nil
+	}
+	if err := validateFolderLocation(cfg, *pair, folder, dest); err != nil {
+		return err
+	}
+	if err := ensureFolderLocation(dest); err != nil {
+		return err
+	}
+	if pair.FolderLocals == nil {
+		pair.FolderLocals = map[string]string{}
+	}
+	if dest == DefaultFolderLocal(*pair, folder) {
+		delete(pair.FolderLocals, folder)
+		if len(pair.FolderLocals) == 0 {
+			pair.FolderLocals = nil
+		}
+	} else {
+		pair.FolderLocals[folder] = dest
+	}
+	pair.NeedsResync = true
+	ClearFolderSynced(pair.ID, folder)
+	if err := SaveConfig(cfg); err != nil {
+		return err
+	}
+	if len(pairFilterNames(*pair)) > 0 {
 		return WritePairFilters(*pair)
 	}
 	return nil
@@ -184,6 +384,11 @@ func ListRootFolders(pair Pair) ([]map[string]any, error) {
 	for _, entry := range entries {
 		if entry.IsDir() {
 			add(entry.Name(), "local")
+		}
+	}
+	for _, folder := range relocatedFolders(pair) {
+		if st, err := os.Stat(FolderLocal(pair, folder)); err == nil && st.IsDir() {
+			add(folder, "local")
 		}
 	}
 	if RemoteReady(pair) {
@@ -214,6 +419,8 @@ func ListRootFolders(pair Pair) ([]map[string]any, error) {
 			"included": !excluded(pair, name),
 			"local":    found[name]["local"],
 			"remote":   found[name]["remote"],
+			"path":     FolderLocal(pair, name),
+			"moved":    relocated(pair, name),
 		})
 	}
 	return out, nil
@@ -346,6 +553,11 @@ func pairForBisync() *Pair {
 		for i := range cfg.Pairs {
 			if strings.Contains(cmdline, cfg.Pairs[i].Local) {
 				return &cfg.Pairs[i]
+			}
+			for _, folder := range relocatedFolders(cfg.Pairs[i]) {
+				if strings.Contains(cmdline, FolderLocal(cfg.Pairs[i], folder)) {
+					return &cfg.Pairs[i]
+				}
 			}
 		}
 	}

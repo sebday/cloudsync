@@ -92,7 +92,7 @@ func RefreshShortcuts(pair Pair) (int, error) {
 			continue
 		}
 		ext := mimeExt[doc.Mime]
-		target := filepath.Join(pair.Local, doc.Path)
+		target := localDocPath(pair, doc.Path)
 		if !shortcutExts[strings.ToLower(filepath.Ext(target))] {
 			target = target + ext
 		}
@@ -114,29 +114,58 @@ func RefreshShortcuts(pair Pair) (int, error) {
 			written++
 		}
 	}
-	_ = filepath.WalkDir(pair.Local, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == ".Trash-1000" || d.Name() == ".insync" {
-				return filepath.SkipDir
+	clean := func(root string, skipRoots bool) {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
-			if path != pair.Local && filepath.Dir(path) == pair.Local && excluded(pair, d.Name()) {
-				return filepath.SkipDir
+			if d.IsDir() {
+				if d.Name() == ".Trash-1000" || d.Name() == ".insync" {
+					return filepath.SkipDir
+				}
+				if skipRoots && path != root && filepath.Dir(path) == root && skippedRoot(pair, d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext != ".gdoc" && ext != ".gsheet" && ext != ".gslides" && ext != ".gdraw" && ext != ".gform" {
+				return nil
+			}
+			if !wanted[path] {
+				if os.Remove(path) == nil {
+					written++
+				}
 			}
 			return nil
+		})
+	}
+	clean(pair.Local, true)
+	for _, folder := range relocatedFolders(pair) {
+		if excluded(pair, folder) {
+			continue
 		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext != ".gdoc" && ext != ".gsheet" && ext != ".gslides" && ext != ".gdraw" && ext != ".gform" {
-			return nil
-		}
-		if !wanted[path] {
-			if os.Remove(path) == nil {
-				written++
-			}
-		}
-		return nil
-	})
+		clean(FolderLocal(pair, folder), false)
+	}
 	return written, nil
+}
+
+func localDocPath(pair Pair, rel string) string {
+	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	if rel == "" {
+		return pair.Local
+	}
+	root := rel
+	rest := ""
+	if i := strings.Index(rel, "/"); i >= 0 {
+		root = rel[:i]
+		rest = rel[i+1:]
+	}
+	if relocated(pair, root) {
+		if rest == "" {
+			return FolderLocal(pair, root)
+		}
+		return filepath.Join(FolderLocal(pair, root), filepath.FromSlash(rest))
+	}
+	return filepath.Join(pair.Local, filepath.FromSlash(rel))
 }

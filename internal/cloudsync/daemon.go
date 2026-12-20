@@ -48,7 +48,7 @@ func updateTotals(cfg Config) {
 	files := 0
 	var nbytes int64
 	for _, pair := range cfg.Pairs {
-		count, size := WalkLocalTotals(pair.Local, pair.Exclude)
+		count, size := WalkPairTotals(pair)
 		files += count
 		nbytes += size
 	}
@@ -110,18 +110,35 @@ func StopCurrent() {
 }
 
 func runPair(pair Pair, filesOut *[]map[string]any) string {
-	if bisyncRunning() {
-		return "a CloudSync bisync is already running"
-	}
-	if err := EnsureCheckFiles(pair, true); err != nil {
-		return err.Error()
-	}
-	if len(pair.Exclude) > 0 {
+	if len(pairFilterNames(pair)) > 0 {
 		if err := WritePairFilters(pair); err != nil {
 			return err.Error()
 		}
 	}
-	cmd := rcloneCmd(BisyncArgs(pair, false, pair.NeedsResync || FiltersChanged(pair))...)
+	for _, side := range SyncSides(pair) {
+		if err := runSide(side, false, sideNeedsResync(side, false), filesOut); err != "" {
+			return err
+		}
+		if Paused() || PairPaused(pair.ID) {
+			return ""
+		}
+	}
+	if _, err := RefreshShortcuts(pair); err != nil {
+		logLine(fmt.Sprintf("docs refresh failed for %s: %v", pair.ID, err))
+	}
+	_ = ClearNeedsResync(pair.ID)
+	_ = SaveFiltersHash(pair)
+	return ""
+}
+
+func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) string {
+	if bisyncRunning() {
+		return "a CloudSync bisync is already running"
+	}
+	if err := EnsureSideCheckFiles(side, true); err != nil {
+		return err.Error()
+	}
+	cmd := rcloneCmd(BisyncSideArgs(side, dryRun, resync)...)
 	logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if logErr == nil {
 		defer logFile.Close()
@@ -137,12 +154,12 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 	done := make(chan struct{})
 	currentMu.Lock()
 	currentProc = cmd
-	currentPair = pair.ID
+	currentPair = side.Pair.ID
 	currentDone = done
 	currentMu.Unlock()
 
 	watchDone := make(chan struct{})
-	go watchPairStop(pair.ID, watchDone)
+	go watchPairStop(side.Pair.ID, watchDone)
 
 	errors := []string{}
 	scanner := bufio.NewScanner(stderr)
@@ -153,7 +170,7 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 			_, _ = logFile.WriteString(line + "\n")
 		}
 		if stats := ParseStatsLine(line); stats != nil {
-			*filesOut = TransferringFiles(stats, pair)
+			*filesOut = TransferringSideFiles(stats, side.Pair, side.Local)
 			_ = SaveStatus(CollectStatus(true, true, append([]map[string]any{}, *filesOut...), nil))
 			continue
 		}
@@ -174,7 +191,7 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 				name = strings.TrimSpace(text[idx+1:])
 			}
 			if name != "" {
-				appendRecent(filepath.Base(name), firstNonEmpty(pair.Provider, "Google Drive"))
+				appendRecent(filepath.Base(name), firstNonEmpty(side.Pair.Provider, "Google Drive"))
 			}
 		}
 	}
@@ -194,24 +211,26 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 	currentDone = nil
 	currentMu.Unlock()
 	*filesOut = nil
-	if Paused() || PairPaused(pair.ID) {
+	if Paused() || PairPaused(side.Pair.ID) {
 		return ""
 	}
 	if code == 0 {
-		if _, err := RefreshShortcuts(pair); err != nil {
-			logLine(fmt.Sprintf("docs refresh failed for %s: %v", pair.ID, err))
+		if side.Folder != "" {
+			_ = MarkFolderSynced(side.Pair.ID, side.Folder)
 		}
-		_ = ClearNeedsResync(pair.ID)
-		_ = SaveFiltersHash(pair)
 		return ""
 	}
+	label := side.Pair.ID
+	if side.Folder != "" {
+		label += "/" + side.Folder
+	}
 	if code == 7 {
-		return pair.ID + ": bisync needs a bootstrap resync"
+		return label + ": bisync needs a bootstrap resync"
 	}
 	if len(errors) > 0 {
 		return errors[len(errors)-1]
 	}
-	return fmt.Sprintf("%s: rclone bisync exited %d", pair.ID, code)
+	return fmt.Sprintf("%s: rclone bisync exited %d", label, code)
 }
 
 func Loop() error {

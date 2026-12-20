@@ -78,12 +78,60 @@ func RemoteReady(pair Pair) bool {
 	return false
 }
 
+type SyncSide struct {
+	Pair   Pair
+	Folder string
+	Local  string
+	Remote string
+}
+
+func SyncSides(pair Pair) []SyncSide {
+	sides := []SyncSide{{
+		Pair:   pair,
+		Local:  pair.Local,
+		Remote: RemoteSpec(pair),
+	}}
+	for _, folder := range relocatedFolders(pair) {
+		if excluded(pair, folder) {
+			continue
+		}
+		sides = append(sides, SyncSide{
+			Pair:   pair,
+			Folder: folder,
+			Local:  FolderLocal(pair, folder),
+			Remote: FolderRemoteSpec(pair, folder),
+		})
+	}
+	return sides
+}
+
+func sideFilters(side SyncSide) string {
+	if side.Folder == "" {
+		return FiltersFor(side.Pair)
+	}
+	return FiltersFile()
+}
+
+func sideNeedsResync(side SyncSide, force bool) bool {
+	if force || side.Pair.NeedsResync && side.Folder == "" {
+		return true
+	}
+	if side.Folder == "" {
+		return FiltersChanged(side.Pair)
+	}
+	return !FolderSynced(side.Pair.ID, side.Folder)
+}
+
 func BisyncArgs(pair Pair, dryRun, resync bool) []string {
+	return BisyncSideArgs(SyncSide{Pair: pair, Local: pair.Local, Remote: RemoteSpec(pair)}, dryRun, resync)
+}
+
+func BisyncSideArgs(side SyncSide, dryRun, resync bool) []string {
 	args := []string{
 		"bisync",
-		pair.Local,
-		RemoteSpec(pair),
-		"--filters-file", FiltersFor(pair),
+		side.Local,
+		side.Remote,
+		"--filters-file", sideFilters(side),
 		"--create-empty-src-dirs",
 		"--resilient",
 		"--recover",
@@ -109,29 +157,33 @@ func BisyncArgs(pair Pair, dryRun, resync bool) []string {
 }
 
 func EnsureCheckFiles(pair Pair, upload bool) error {
-	st, err := os.Stat(pair.Local)
+	return EnsureSideCheckFiles(SyncSide{Pair: pair, Local: pair.Local, Remote: RemoteSpec(pair)}, upload)
+}
+
+func EnsureSideCheckFiles(side SyncSide, upload bool) error {
+	st, err := os.Stat(side.Local)
 	if err != nil || !st.IsDir() {
-		return fmt.Errorf("%s is not mounted", pair.Local)
+		return fmt.Errorf("%s is not mounted", side.Local)
 	}
-	marker := filepath.Join(pair.Local, "RCLONE_TEST")
+	marker := filepath.Join(side.Local, "RCLONE_TEST")
 	if _, err := os.Stat(marker); os.IsNotExist(err) {
 		if err := os.WriteFile(marker, []byte("cloudsync\n"), 0o644); err != nil {
 			return err
 		}
 	}
-	stdout, _, code, err := runRclone(30*time.Second, "lsf", RemoteSpec(pair), "--include", "RCLONE_TEST")
+	stdout, _, code, err := runRclone(30*time.Second, "lsf", side.Remote, "--include", "RCLONE_TEST")
 	if err == nil && code == 0 && strings.Contains(stdout, "RCLONE_TEST") {
 		return nil
 	}
 	if !upload {
 		return nil
 	}
-	tmp := filepath.Join(pair.Local, ".cloudsync-rclone-test")
+	tmp := filepath.Join(side.Local, ".cloudsync-rclone-test")
 	if err := os.WriteFile(tmp, []byte("cloudsync\n"), 0o644); err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	remote := RemoteSpec(pair)
+	remote := side.Remote
 	dest := strings.TrimSuffix(remote, ":") + ":RCLONE_TEST"
 	if !strings.HasSuffix(remote, ":") {
 		dest = strings.TrimSuffix(remote, "/") + "/RCLONE_TEST"
@@ -220,6 +272,10 @@ func ParseStatsLine(line string) map[string]any {
 }
 
 func TransferringFiles(stats map[string]any, pair Pair) []map[string]any {
+	return TransferringSideFiles(stats, pair, pair.Local)
+}
+
+func TransferringSideFiles(stats map[string]any, pair Pair, local string) []map[string]any {
 	rows, _ := stats["transferring"].([]any)
 	out := make([]map[string]any, 0)
 	for _, row := range rows {
@@ -233,7 +289,7 @@ func TransferringFiles(stats map[string]any, pair Pair) []map[string]any {
 		}
 		path := name
 		if !strings.HasPrefix(name, "/") {
-			path = filepath.Join(pair.Local, name)
+			path = filepath.Join(local, name)
 		}
 		done := int64(intFrom(item["bytes"]))
 		total := int64(intFrom(item["size"]))
@@ -273,7 +329,7 @@ func WalkLocalTotals(local string, exclude []string) (int, int64) {
 			if name == ".Trash-1000" || strings.HasPrefix(name, ".Trash-") || name == ".insync" {
 				return filepath.SkipDir
 			}
-			if path != local && filepath.Dir(path) == local && excluded(pair, name) {
+			if path != local && filepath.Dir(path) == local && skippedRoot(pair, name) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -292,6 +348,19 @@ func WalkLocalTotals(local string, exclude []string) (int, int64) {
 		nbytes += info.Size()
 		return nil
 	})
+	return files, nbytes
+}
+
+func WalkPairTotals(pair Pair) (int, int64) {
+	files, nbytes := WalkLocalTotals(pair.Local, pairFilterNames(pair))
+	for _, folder := range relocatedFolders(pair) {
+		if excluded(pair, folder) {
+			continue
+		}
+		count, size := WalkLocalTotals(FolderLocal(pair, folder), nil)
+		files += count
+		nbytes += size
+	}
 	return files, nbytes
 }
 

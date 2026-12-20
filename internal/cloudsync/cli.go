@@ -84,10 +84,14 @@ func Main(args []string) int {
 		code, err = cmdFolders(pair)
 	case "set-folder":
 		if len(args) < 4 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync set-folder <pair> <folder> include|exclude")
+			fmt.Fprintln(os.Stderr, "usage: cloudsync set-folder <pair> <folder> include|exclude|path [dir]")
 			return 1
 		}
-		code, err = cmdSetFolder(args[1], args[2], args[3])
+		dest := ""
+		if len(args) > 4 {
+			dest = args[4]
+		}
+		code, err = cmdSetFolder(args[1], args[2], args[3], dest)
 	case "open":
 		pair := ""
 		if len(args) > 1 {
@@ -273,36 +277,53 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 	if bisyncRunning() {
 		return 1, fmt.Errorf("a CloudSync bisync is already running")
 	}
-	if err := EnsureCheckFiles(pair, !dryRun); err != nil {
-		return 1, err
-	}
-	if len(pair.Exclude) > 0 {
+	if len(pairFilterNames(pair)) > 0 {
 		if err := WritePairFilters(pair); err != nil {
 			return 1, err
 		}
 	}
-	cmd := rcloneCmd(BisyncArgs(pair, dryRun, resync || pair.NeedsResync || FiltersChanged(pair))...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if !dryRun {
-		if logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); logErr == nil {
-			defer logFile.Close()
-			cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
-			cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
+	code := 0
+	for _, side := range SyncSides(pair) {
+		if err := EnsureSideCheckFiles(side, !dryRun); err != nil {
+			return 1, err
 		}
-	}
-	err := cmd.Run()
-	if err == nil {
+		sideResync := resync || sideNeedsResync(side, false)
+		cmd := rcloneCmd(BisyncSideArgs(side, dryRun, sideResync)...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
 		if !dryRun {
-			_ = ClearNeedsResync(pair.ID)
-			_ = SaveFiltersHash(pair)
+			if logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); logErr == nil {
+				cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
+				cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
+				err := cmd.Run()
+				_ = logFile.Close()
+				if err != nil {
+					if exit, ok := err.(*exec.ExitError); ok {
+						return exit.ExitCode(), nil
+					}
+					return 1, err
+				}
+			} else if err := cmd.Run(); err != nil {
+				if exit, ok := err.(*exec.ExitError); ok {
+					return exit.ExitCode(), nil
+				}
+				return 1, err
+			}
+		} else if err := cmd.Run(); err != nil {
+			if exit, ok := err.(*exec.ExitError); ok {
+				return exit.ExitCode(), nil
+			}
+			return 1, err
 		}
-		return 0, nil
+		if !dryRun && side.Folder != "" {
+			_ = MarkFolderSynced(pair.ID, side.Folder)
+		}
 	}
-	if exit, ok := err.(*exec.ExitError); ok {
-		return exit.ExitCode(), nil
+	if !dryRun && code == 0 {
+		_ = ClearNeedsResync(pair.ID)
+		_ = SaveFiltersHash(pair)
 	}
-	return 1, err
+	return code, nil
 }
 
 func selectedPairs(cfg Config, pairID string) ([]Pair, error) {
@@ -460,18 +481,25 @@ func cmdFolders(pairID string) (int, error) {
 	return 0, nil
 }
 
-func cmdSetFolder(pairID, folder, mode string) (int, error) {
-	included := false
+func cmdSetFolder(pairID, folder, mode, dest string) (int, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "include", "included", "on":
-		included = true
+		if err := SetFolderIncluded(pairID, folder, true); err != nil {
+			return 1, err
+		}
 	case "exclude", "excluded", "off":
-		included = false
+		if err := SetFolderIncluded(pairID, folder, false); err != nil {
+			return 1, err
+		}
+	case "path", "move", "location":
+		if strings.TrimSpace(dest) == "" {
+			return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> path <dir|default>")
+		}
+		if err := SetFolderLocation(pairID, folder, dest); err != nil {
+			return 1, err
+		}
 	default:
-		return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> include|exclude")
-	}
-	if err := SetFolderIncluded(pairID, folder, included); err != nil {
-		return 1, err
+		return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> include|exclude|path [dir]")
 	}
 	return cmdFolders(pairID)
 }
