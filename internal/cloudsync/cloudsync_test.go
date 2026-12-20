@@ -30,6 +30,7 @@ func TestBisyncArgs(t *testing.T) {
 		"--check-filename RCLONE_TEST",
 		"--max-delete 25",
 		"--drive-skip-gdocs",
+		"--drive-skip-dangling-shortcuts",
 		"--dry-run",
 		"--resync",
 		"--resync-mode newer",

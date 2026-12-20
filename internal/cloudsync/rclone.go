@@ -140,6 +140,7 @@ func BisyncSideArgs(side SyncSide, dryRun, resync bool) []string {
 		"--conflict-loser", "num",
 		"--max-delete", "25",
 		"--drive-skip-gdocs",
+		"--drive-skip-dangling-shortcuts",
 		"--check-access",
 		"--check-filename", "RCLONE_TEST",
 		"--stats", "1s",
