@@ -28,7 +28,6 @@ func TestBisyncArgs(t *testing.T) {
 		"--filters-file",
 		"--check-access",
 		"--check-filename RCLONE_TEST",
-		"--max-delete 25",
 		"--drive-skip-gdocs",
 		"--drive-skip-dangling-shortcuts",
 		"--dry-run",
@@ -39,6 +38,9 @@ func TestBisyncArgs(t *testing.T) {
 		if !strings.Contains(args, needle) {
 			t.Fatalf("missing %q in %s", needle, args)
 		}
+	}
+	if strings.Contains(args, "--max-delete") {
+		t.Fatalf("bisync should not cap deletes: %s", args)
 	}
 }
 
