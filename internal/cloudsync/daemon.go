@@ -331,16 +331,6 @@ func Loop() error {
 			_ = os.Remove(PIDFile())
 			return nil
 		}
-		if InsyncRunning() {
-			_ = SaveStatus(CollectStatus(true, false, nil, []string{"Insync is still running. Stop it before CloudSync writes to Drive."}))
-			if waitOrStop(5 * time.Second) {
-				continue
-			}
-			_ = SaveStatus(CollectStatus(false, false, nil, nil))
-			_ = os.Remove(PIDFile())
-			return nil
-		}
-
 		for _, pair := range cfg.Pairs {
 			if stopping() || Paused() {
 				break

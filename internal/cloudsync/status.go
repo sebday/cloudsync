@@ -16,7 +16,6 @@ type Status struct {
 	SyncedFiles   int              `json:"syncedFiles"`
 	SyncedBytes   int64            `json:"syncedBytes"`
 	NeedsSetup    bool             `json:"needsSetup"`
-	InsyncRunning bool             `json:"insyncRunning"`
 	Daemon        bool             `json:"daemon"`
 	GeneratedAt   int64            `json:"generatedAt"`
 }
@@ -164,7 +163,6 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 	}
 
 	isPaused := Paused()
-	insync := InsyncRunning()
 	ok := RcloneAvailable()
 	errText := ""
 	status := "Idle"
@@ -175,8 +173,6 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 		status = "Paused"
 	} else if syncing {
 		status = "Syncing"
-	} else if insync {
-		status = "Insync still running"
 	} else if setupNeeded {
 		status = "Setup needed"
 	} else if len(errors) > 0 {
@@ -203,7 +199,6 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 		SyncedFiles:   totals.Files,
 		SyncedBytes:   totals.Bytes,
 		NeedsSetup:    setupNeeded,
-		InsyncRunning: insync,
 		Daemon:        daemon,
 		GeneratedAt:   Now(),
 	}

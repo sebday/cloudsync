@@ -1,40 +1,100 @@
 # CloudSync
 
-rclone-backed Google Drive sync for this machine.
+Two-way Google Drive sync built on rclone. CloudSync keeps one or more local folders in sync with Drive, runs as a user service, and exposes a small CLI for status, pause, and folder settings.
 
 ![CloudSync panel](preview.png)
 
-## What it syncs
+## Features
 
-| Pair | Account | Local folder |
-|---|---|---|
-| `home` | `sebday@gmail.com` | `/mnt/googlehome` |
-| `work` | `seb@day.marketing` | `/home/seb/GoogleWork` |
+- Two-way sync with `rclone bisync`
+- Multiple Drive accounts, each with its own local folder
+- Include or exclude top-level Drive folders
+- Point a Drive folder at another local path without moving the old copy
+- Pause sync globally or per account
+- Google Docs stay in Drive; local shortcut files are left untouched
 
-Google Docs stay in Drive. Local `.gdoc` / `.gsheet` / `.gdsheet` shortcuts are kept, matching Insync.
+## Requirements
 
-## Build
+- Linux with a systemd user session
+- Go 1.26 or newer
+- [rclone](https://rclone.org/) on `PATH`, or at `~/.local/bin/rclone`
+- A Google account with Drive access
+
+rclone can sign in with its shared Google client. A personal OAuth client is more reliable for regular use. Create a Desktop app client in Google Cloud, enable the Drive API, then save the client ID and secret with `cloudsync set-client`.
+
+## Install
 
 ```bash
-make
+git clone https://github.com/sebday/cloudsync.git
+cd cloudsync
 make install
 ```
+
+`make install` builds the binary, installs it to `~/.local/bin/cloudsync`, and installs the user service. The service file currently starts `~/Projects/cloudsync/bin/cloudsync`. Clone the repo there, or edit `~/.config/systemd/user/cloudsync.service` to match your checkout.
+
+## Setup
+
+The first command that needs config writes `~/.config/cloudsync/config.json`. Replace the generated pairs with your own accounts and local folders:
+
+```json
+{
+  "intervalSec": 120,
+  "pairs": [
+    {
+      "id": "home",
+      "name": "Home",
+      "email": "you@example.com",
+      "provider": "Google Drive",
+      "remote": "gdrive-home",
+      "local": "/home/you/GoogleDrive"
+    }
+  ]
+}
+```
+
+Then sign in, check what the first sync would do, and run the initial two-way sync:
+
+```bash
+cloudsync set-client YOUR_CLIENT_ID YOUR_CLIENT_SECRET
+cloudsync connect home
+cloudsync dry-run home
+cloudsync bootstrap home
+cloudsync start
+systemctl --user enable cloudsync
+```
+
+`bootstrap` is the first two-way sync. Stop the daemon before running it. Live sync stays off for an account until that account has been bootstrapped.
+
+Config and rclone credentials live in `~/.config/cloudsync/`. Logs and sync state live in `~/.local/state/cloudsync/`.
 
 ## Commands
 
 ```bash
-bin/cloudsync status
-bin/cloudsync connect home
-bin/cloudsync connect work
-bin/cloudsync dry-run
-bin/cloudsync bootstrap
-bin/cloudsync start
-bin/cloudsync pause
-bin/cloudsync resume
-bin/cloudsync folders home
-bin/cloudsync set-folder home Videos path /mnt/external/Videos
+cloudsync status
+cloudsync start
+cloudsync stop
+cloudsync pause
+cloudsync resume
+cloudsync pause home
+cloudsync resume home
+cloudsync sync
+cloudsync folders home
+cloudsync set-folder home Videos exclude
+cloudsync set-folder home Videos include
+cloudsync set-folder home Videos path /mnt/external/Videos
+cloudsync set-folder home Videos path default
+cloudsync open home
 ```
 
-A settings row can link a root folder to another local path, and a relocated folder can be linked back to the account root. The old folder stays where it is. The account sync leaves a relocated folder out, and CloudSync syncs the new path with the matching Drive folder.
+`set-folder ... path` changes the local folder CloudSync syncs for that Drive folder. The previous folder is left in place. `path default` links it back under the account folder.
 
-`bootstrap` is the first two-way sync. It refuses to run while Insync is still running.
+## Notes
+
+- Drive deletes go to Google Drive trash. Local deletes are permanent.
+- Changing included or excluded folders triggers a resync on the next pass for that account.
+- Stop any other two-way Drive client for the same folders before bootstrap or live sync.
+- `cloudsync status` prints JSON for panels and scripts.
+
+## License
+
+MIT

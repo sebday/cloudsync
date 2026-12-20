@@ -77,31 +77,6 @@ func WhichRclone() string {
 	return "rclone"
 }
 
-func InsyncRunning() bool {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == "" || entry.Name()[0] < '0' || entry.Name()[0] > '9' {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
-		if err != nil {
-			continue
-		}
-		cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
-		if !strings.Contains(cmdline, "insync") || strings.Contains(cmdline, "cloudsync") {
-			continue
-		}
-		padded := " " + cmdline + " "
-		if strings.Contains(cmdline, "/insync") || strings.HasPrefix(strings.TrimSpace(cmdline), "insync") || strings.Contains(padded, " insync ") {
-			return true
-		}
-	}
-	return false
-}
-
 func expandHome(path string) string {
 	if path == "~" {
 		return homeDir()

@@ -96,7 +96,7 @@ func DefaultPairs() []Pair {
 }
 
 const DefaultFilters = `# CloudSync rclone filters. One rule per line.
-# Google Docs stay in Drive; local Insync shortcut files are left untouched.
+# Google Docs stay in Drive; local shortcut files are left untouched.
 - .Trash-1000/**
 - .Trash-*/**
 - **/.Trash-1000/**

@@ -61,15 +61,10 @@ func Main(args []string) int {
 		code, err = cmdDryRun(pair)
 	case "bootstrap":
 		pair := ""
-		force := false
-		for _, arg := range args[1:] {
-			if arg == "--force" {
-				force = true
-				continue
-			}
-			pair = arg
+		if len(args) > 1 {
+			pair = args[1]
 		}
-		code, err = cmdBootstrap(pair, force)
+		code, err = cmdBootstrap(pair)
 	case "sync":
 		pair := ""
 		if len(args) > 1 {
@@ -368,10 +363,7 @@ func cmdDryRun(pairID string) (int, error) {
 	return code, nil
 }
 
-func cmdBootstrap(pairID string, force bool) (int, error) {
-	if InsyncRunning() && !force {
-		return 1, fmt.Errorf("Insync is still running. Stop it first, or pass --force.")
-	}
+func cmdBootstrap(pairID string) (int, error) {
 	if DaemonRunning() {
 		return 1, fmt.Errorf("stop the CloudSync daemon before bootstrap")
 	}
@@ -411,9 +403,6 @@ func cmdBootstrap(pairID string, force bool) (int, error) {
 }
 
 func cmdSync(pairID string) (int, error) {
-	if InsyncRunning() {
-		return 1, fmt.Errorf("Insync is still running")
-	}
 	if DaemonRunning() || bisyncRunning() {
 		return 1, fmt.Errorf("stop CloudSync sync before a manual sync")
 	}
