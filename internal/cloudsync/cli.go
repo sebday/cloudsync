@@ -294,12 +294,18 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 				_ = logFile.Close()
 				if err != nil {
 					if exit, ok := err.(*exec.ExitError); ok {
+						if exit.ExitCode() == 7 {
+							MarkSideNeedsResync(side)
+						}
 						return exit.ExitCode(), nil
 					}
 					return 1, err
 				}
 			} else if err := cmd.Run(); err != nil {
 				if exit, ok := err.(*exec.ExitError); ok {
+					if exit.ExitCode() == 7 {
+						MarkSideNeedsResync(side)
+					}
 					return exit.ExitCode(), nil
 				}
 				return 1, err

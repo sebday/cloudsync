@@ -206,6 +206,9 @@ func SetFolderIncluded(pairID, folder string, included bool) error {
 	if folder == "" || strings.Contains(folder, "/") || folder == "." || folder == ".." {
 		return fmt.Errorf("invalid folder")
 	}
+	if bisyncRunning() {
+		return fmt.Errorf("stop CloudSync sync before changing folder settings")
+	}
 	cfg, err := EnsureConfig()
 	if err != nil {
 		return err
@@ -229,6 +232,9 @@ func SetFolderIncluded(pairID, folder string, included bool) error {
 		return nil
 	}
 	pair.NeedsResync = true
+	if relocated(*pair, folder) {
+		ClearFolderSynced(pair.ID, folder)
+	}
 	if err := SaveConfig(cfg); err != nil {
 		return err
 	}
@@ -529,14 +535,14 @@ func tailFile(path string, max int64) string {
 	return string(buf[:n])
 }
 
-func pairForBisync() *Pair {
+func pairForBisync() (*Pair, string) {
 	cfg, err := LoadConfig()
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -551,25 +557,27 @@ func pairForBisync() *Pair {
 			continue
 		}
 		for i := range cfg.Pairs {
-			if strings.Contains(cmdline, cfg.Pairs[i].Local) {
-				return &cfg.Pairs[i]
-			}
-			for _, folder := range relocatedFolders(cfg.Pairs[i]) {
-				if strings.Contains(cmdline, FolderLocal(cfg.Pairs[i], folder)) {
-					return &cfg.Pairs[i]
+			pair := &cfg.Pairs[i]
+			for _, folder := range relocatedFolders(*pair) {
+				local := FolderLocal(*pair, folder)
+				if local != "" && strings.Contains(cmdline, local) {
+					return pair, local
 				}
+			}
+			if pair.Local != "" && strings.Contains(cmdline, pair.Local) {
+				return pair, pair.Local
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 func LiveTransfers() []map[string]any {
 	if !bisyncRunning() {
 		return nil
 	}
-	pair := pairForBisync()
-	if pair == nil {
+	pair, local := pairForBisync()
+	if pair == nil || local == "" {
 		return nil
 	}
 	paths := []string{TransferLogFile(), "/tmp/cloudsync-bootstrap/bootstrap.log"}
@@ -591,9 +599,30 @@ func LiveTransfers() []map[string]any {
 		if stats == nil {
 			continue
 		}
-		return ActivityFiles(stats, text, *pair)
+		return ActivitySideFiles(stats, text, *pair, local)
 	}
 	return nil
+}
+
+func SetNeedsResync(pairID string) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	pair := PairByID(cfg, pairID)
+	if pair == nil || pair.NeedsResync {
+		return nil
+	}
+	pair.NeedsResync = true
+	return SaveConfig(cfg)
+}
+
+func MarkSideNeedsResync(side SyncSide) {
+	if side.Folder != "" {
+		ClearFolderSynced(side.Pair.ID, side.Folder)
+		return
+	}
+	_ = SetNeedsResync(side.Pair.ID)
 }
 
 func ClearNeedsResync(pairID string) error {

@@ -172,6 +172,9 @@ func TestRelocatedFolderExcludedFromMainFilters(t *testing.T) {
 }
 
 func TestSetFolderLocationLinksWithoutMovingFiles(t *testing.T) {
+	if bisyncRunning() {
+		t.Skip("live bisync is running")
+	}
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
@@ -227,6 +230,9 @@ func TestSetFolderLocationLinksWithoutMovingFiles(t *testing.T) {
 }
 
 func TestSetFolderLocationAllowsOccupiedDestination(t *testing.T) {
+	if bisyncRunning() {
+		t.Skip("live bisync is running")
+	}
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
@@ -396,5 +402,88 @@ func TestActivitySideFilesShowsReadsAndTransfers(t *testing.T) {
 	detail, _ := scan[0]["detail"].(string)
 	if !strings.Contains(detail, "47,525 listed") || !strings.Contains(detail, "16,581 checked") {
 		t.Fatalf("scan detail = %q", detail)
+	}
+
+	many := make([]any, 0, 14)
+	for i := 0; i < 14; i++ {
+		many = append(many, map[string]any{
+			"name":       "Films/clip-" + string(rune('a'+i)) + ".mkv",
+			"bytes":      float64(10),
+			"size":       float64(20),
+			"percentage": float64(50),
+			"srcFs":      "/mnt/external/Videos",
+			"dstFs":      "gdrive-home:Videos",
+		})
+	}
+	rows = ActivitySideFiles(map[string]any{"transferring": many}, "", pair, "/mnt/external/Videos")
+	if len(rows) != 14 {
+		t.Fatalf("expected every active transfer, got %d", len(rows))
+	}
+	path, _ := rows[0]["path"].(string)
+	if path != "/mnt/external/Videos/Films/clip-a.mkv" {
+		t.Fatalf("relocated activity path = %q", path)
+	}
+}
+
+func TestMarkSideNeedsResync(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	cfg := Config{Pairs: []Pair{{ID: "home", Local: "/mnt/googlehome", Remote: "gdrive-home"}}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkFolderSynced("home", "Videos"); err != nil {
+		t.Fatal(err)
+	}
+	MarkSideNeedsResync(SyncSide{Pair: cfg.Pairs[0], Folder: "Videos"})
+	if FolderSynced("home", "Videos") {
+		t.Fatal("folder sync marker should be cleared after a critical abort")
+	}
+	MarkSideNeedsResync(SyncSide{Pair: cfg.Pairs[0]})
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Pairs[0].NeedsResync {
+		t.Fatal("pair should need a resync after a critical abort")
+	}
+}
+
+func TestSetFolderIncludedClearsRelocatedSyncMarker(t *testing.T) {
+	if bisyncRunning() {
+		t.Skip("live bisync is running")
+	}
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	local := filepath.Join(root, "home")
+	dest := filepath.Join(root, "external", "Videos")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Pairs: []Pair{{
+		ID:           "home",
+		Local:        local,
+		Remote:       "gdrive-home",
+		FolderLocals: map[string]string{"Videos": dest},
+	}}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkFolderSynced("home", "Videos"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetFolderIncluded("home", "Videos", false); err != nil {
+		t.Fatal(err)
+	}
+	if FolderSynced("home", "Videos") {
+		t.Fatal("excluding a relocated folder should clear its sync marker")
 	}
 }

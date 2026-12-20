@@ -289,7 +289,7 @@ func ActivitySideFiles(stats map[string]any, logText string, pair Pair, local st
 	seen := map[string]bool{}
 	add := func(row map[string]any) {
 		name, _ := row["name"].(string)
-		if name == "" || seen[name] || len(out) >= 12 {
+		if name == "" || seen[name] {
 			return
 		}
 		seen[name] = true

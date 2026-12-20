@@ -268,6 +268,7 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 		label += "/" + side.Folder
 	}
 	if code == 7 {
+		MarkSideNeedsResync(side)
 		return label + ": bisync needs a bootstrap resync"
 	}
 	if len(errors) > 0 {
