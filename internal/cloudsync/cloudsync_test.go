@@ -34,6 +34,7 @@ func TestBisyncArgs(t *testing.T) {
 		"--dry-run",
 		"--resync",
 		"--resync-mode newer",
+		"-vv",
 	} {
 		if !strings.Contains(args, needle) {
 			t.Fatalf("missing %q in %s", needle, args)
@@ -298,5 +299,99 @@ func TestSetRcloneRemoteKeys(t *testing.T) {
 	}
 	if strings.Contains(text, "client_secret = secret\n\n[gdrive-work]") == false && !strings.Contains(text, "client_secret = secret") {
 		t.Fatalf("secret was not written")
+	}
+}
+
+func TestRecentNameFromLog(t *testing.T) {
+	copied := `{"time":"2026-12-20T11:24:44.25517455Z","level":"info","msg":"Copied (replaced existing)","size":62979,"object":"Music/.evoplayer/playlists/all.m3u","objectType":"*local.Object","source":"operations/copy.go:387"}`
+	if got := RecentNameFromLog(copied); got != "all.m3u" {
+		t.Fatalf("copied json name = %q", got)
+	}
+	updated := `{"level":"info","msg":"Updated modification time in destination","object":"Notes/.obsidian/workspace.json","source":"operations/operations.go:355"}`
+	if got := RecentNameFromLog(updated); got != "workspace.json" {
+		t.Fatalf("updated json name = %q", got)
+	}
+	stats := `{"level":"info","msg":"1.246 MiB / 1.246 MiB, 100%","stats":{"transfers":5},"source":"accounting/stats.go:554"}`
+	if got := RecentNameFromLog(stats); got != "" {
+		t.Fatalf("stats line should not become a recent name, got %q", got)
+	}
+	if got := RecentNameFromLog("Copied: Music/song.mp3"); got != "song.mp3" {
+		t.Fatalf("plain log name = %q", got)
+	}
+}
+
+func TestActivityNameFromLog(t *testing.T) {
+	checked := `{"level":"debug","msg":"Unchanged skipping","object":"Documents/notes.txt"}`
+	if got := ActivityNameFromLog(checked); got != "Documents/notes.txt" {
+		t.Fatalf("checked name = %q", got)
+	}
+	march := `{"level":"debug","msg":"both path1 and path2 Music/song.mp3"}`
+	if got := ActivityNameFromLog(march); got != "Music/song.mp3" {
+		t.Fatalf("march name = %q", got)
+	}
+	stats := `{"level":"info","msg":"0 B / 0 B","stats":{"listed":12,"checks":4}}`
+	if got := ActivityNameFromLog(stats); got != "" {
+		t.Fatalf("stats line should not become an activity name, got %q", got)
+	}
+	marker := `{"level":"debug","msg":"Unchanged skipping","object":"RCLONE_TEST"}`
+	if got := ActivityNameFromLog(marker); got != "" {
+		t.Fatalf("marker should be skipped, got %q", got)
+	}
+	lock := `{"level":"info","msg":"Lock file found, but it expired","object":"/home/seb/.cache/rclone/bisync/mnt_googlehome..gdrive-home_.lck"}`
+	if got := ActivityNameFromLog(lock); got != "" {
+		t.Fatalf("lock file should be skipped, got %q", got)
+	}
+	stamp := `{"level":"debug","msg":"modification time the same (differ by 0s, within tolerance 1ns)","object":"2024-12-10 11:34:46.506000041 +0000 UTC"}`
+	if got := ActivityNameFromLog(stamp); got != "" {
+		t.Fatalf("timestamp object should be skipped, got %q", got)
+	}
+	filtered := FilterActivityFiles([]map[string]any{
+		{"name": "2024-12-10 11:34:46.506000041 +0000 UTC"},
+		{"name": "notes.txt"},
+	})
+	if len(filtered) != 1 || filtered[0]["name"] != "notes.txt" {
+		t.Fatalf("filtered activity = %#v", filtered)
+	}
+}
+
+func TestActivitySideFilesShowsReadsAndTransfers(t *testing.T) {
+	pair := Pair{ID: "home", Local: "/mnt/googlehome"}
+	stats := map[string]any{
+		"listed": float64(1200),
+		"checks": float64(340),
+		"transferring": []any{
+			map[string]any{"name": "Films/clip.mkv", "bytes": float64(50), "size": float64(100), "percentage": float64(50)},
+		},
+		"checking": []any{"Documents/notes.txt"},
+	}
+	logText := strings.Join([]string{
+		`{"level":"debug","msg":"Unchanged skipping","object":"Music/song.mp3"}`,
+		`{"level":"debug","msg":"both path1 and path2 Pictures/photo.jpg"}`,
+	}, "\n")
+	rows := ActivitySideFiles(stats, logText, pair, pair.Local)
+	if len(rows) < 3 {
+		t.Fatalf("expected transfer and reading rows, got %#v", rows)
+	}
+	if rows[0]["name"] != "clip.mkv" || rows[0]["action"] != "syncing" {
+		t.Fatalf("first row should be the transfer, got %#v", rows[0])
+	}
+	foundRead := false
+	for _, row := range rows {
+		if row["action"] == "reading" {
+			foundRead = true
+		}
+	}
+	if !foundRead {
+		t.Fatalf("expected a reading row, got %#v", rows)
+	}
+
+	scanLog := `{"level":"info","msg":"Lock file found, but it expired","object":"/home/seb/.cache/rclone/bisync/mnt_googlehome..gdrive-home_.lck"}`
+	scan := ActivitySideFiles(map[string]any{"listed": float64(47525), "checks": float64(16581)}, scanLog, pair, pair.Local)
+	if len(scan) != 1 || scan[0]["name"] != "reading files" {
+		t.Fatalf("scan fallback = %#v", scan)
+	}
+	detail, _ := scan[0]["detail"].(string)
+	if !strings.Contains(detail, "47,525 listed") || !strings.Contains(detail, "16,581 checked") {
+		t.Fatalf("scan detail = %q", detail)
 	}
 }

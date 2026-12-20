@@ -236,6 +236,7 @@ func EnrichStatus(payload Status) Status {
 			payload.Status = "Syncing"
 		}
 	}
+	payload.Files = FilterActivityFiles(payload.Files)
 	return payload
 }
 

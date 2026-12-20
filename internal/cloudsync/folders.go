@@ -591,7 +591,7 @@ func LiveTransfers() []map[string]any {
 		if stats == nil {
 			continue
 		}
-		return TransferringFiles(stats, *pair)
+		return ActivityFiles(stats, text, *pair)
 	}
 	return nil
 }

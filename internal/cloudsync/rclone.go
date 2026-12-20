@@ -146,7 +146,7 @@ func BisyncSideArgs(side SyncSide, dryRun, resync bool) []string {
 		"--stats", "1s",
 		"--stats-one-line",
 		"--use-json-log",
-		"-v",
+		"-vv",
 	}
 	if dryRun {
 		args = append(args, "--dry-run")
@@ -277,6 +277,49 @@ func TransferringFiles(stats map[string]any, pair Pair) []map[string]any {
 }
 
 func TransferringSideFiles(stats map[string]any, pair Pair, local string) []map[string]any {
+	return ActivitySideFiles(stats, "", pair, local)
+}
+
+func ActivityFiles(stats map[string]any, logText string, pair Pair) []map[string]any {
+	return ActivitySideFiles(stats, logText, pair, pair.Local)
+}
+
+func ActivitySideFiles(stats map[string]any, logText string, pair Pair, local string) []map[string]any {
+	out := make([]map[string]any, 0)
+	seen := map[string]bool{}
+	add := func(row map[string]any) {
+		name, _ := row["name"].(string)
+		if name == "" || seen[name] || len(out) >= 12 {
+			return
+		}
+		seen[name] = true
+		out = append(out, row)
+	}
+	for _, row := range transferringRows(stats, pair, local) {
+		add(row)
+	}
+	for _, name := range checkingNames(stats) {
+		add(activityRow(name, local, pair.ID, "reading", "reading"))
+	}
+	if logText != "" {
+		lines := strings.Split(logText, "\n")
+		for i := len(lines) - 1; i >= 0 && len(out) < 12; i-- {
+			name := ActivityNameFromLog(lines[i])
+			if name == "" {
+				continue
+			}
+			add(activityRow(name, local, pair.ID, "reading", "reading"))
+		}
+	}
+	if len(out) == 0 {
+		if row := scanActivityRow(stats, pair); row != nil {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func transferringRows(stats map[string]any, pair Pair, local string) []map[string]any {
 	rows, _ := stats["transferring"].([]any)
 	out := make([]map[string]any, 0)
 	for _, row := range rows {
@@ -311,6 +354,156 @@ func TransferringSideFiles(stats map[string]any, pair Pair, local string) []map[
 		})
 	}
 	return out
+}
+
+func checkingNames(stats map[string]any) []string {
+	rows, _ := stats["checking"].([]any)
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		switch item := row.(type) {
+		case string:
+			if item != "" {
+				out = append(out, item)
+			}
+		case map[string]any:
+			name, _ := item["name"].(string)
+			if name != "" {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func activityRow(name, local, pairID, action, detail string) map[string]any {
+	path := name
+	if !strings.HasPrefix(name, "/") {
+		path = filepath.Join(local, name)
+	}
+	return map[string]any{
+		"path":   path,
+		"name":   filepath.Base(name),
+		"action": action,
+		"detail": detail,
+		"pair":   pairID,
+	}
+}
+
+func scanActivityRow(stats map[string]any, pair Pair) map[string]any {
+	listed := intFrom(stats["listed"])
+	checks := intFrom(stats["checks"])
+	if listed <= 0 && checks <= 0 {
+		return nil
+	}
+	detail := fmt.Sprintf("%s listed", formatCount(listed))
+	if checks > 0 {
+		detail = fmt.Sprintf("%s listed · %s checked", formatCount(listed), formatCount(checks))
+	}
+	return map[string]any{
+		"path":   pair.Local,
+		"name":   "reading files",
+		"action": "reading",
+		"detail": detail,
+		"pair":   pair.ID,
+	}
+}
+
+func ActivityNameFromLog(line string) string {
+	text := strings.TrimSpace(line)
+	if text == "" || !strings.HasPrefix(text, "{") {
+		return ""
+	}
+	var payload struct {
+		Level  string         `json:"level"`
+		Msg    string         `json:"msg"`
+		Object string         `json:"object"`
+		Stats  map[string]any `json:"stats"`
+	}
+	if json.Unmarshal([]byte(text), &payload) != nil {
+		return ""
+	}
+	if payload.Stats != nil {
+		return ""
+	}
+	msg := strings.TrimSpace(payload.Msg)
+	if payload.Level == "debug" {
+		if name := cleanActivityName(payload.Object); name != "" {
+			return name
+		}
+	}
+	for _, prefix := range []string{
+		"both path1 and path2 ",
+		"path1 only ",
+		"path2 only ",
+		"is Object ",
+		"is Dir ",
+	} {
+		if strings.HasPrefix(msg, prefix) {
+			return cleanActivityName(strings.TrimSpace(strings.TrimPrefix(msg, prefix)))
+		}
+	}
+	return ""
+}
+
+func cleanActivityName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "rclone" {
+		return ""
+	}
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "file system") || strings.Contains(name, "/.cache/rclone/") {
+		return ""
+	}
+	base := filepath.Base(name)
+	if base == "RCLONE_TEST" || strings.Contains(base, ".partial") || strings.HasSuffix(base, ".lck") {
+		return ""
+	}
+	if looksLikeTimestamp(name) {
+		return ""
+	}
+	return name
+}
+
+func FilterActivityFiles(files []map[string]any) []map[string]any {
+	if len(files) == 0 {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(files))
+	for _, row := range files {
+		name, _ := row["name"].(string)
+		if name == "reading files" || cleanActivityName(name) != "" {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func looksLikeTimestamp(name string) bool {
+	if len(name) < 20 || name[4] != '-' || name[7] != '-' || name[10] != ' ' {
+		return false
+	}
+	return strings.HasSuffix(name, " UTC")
+}
+
+func formatCount(n int) string {
+	if n < 0 {
+		n = 0
+	}
+	digits := fmt.Sprintf("%d", n)
+	if len(digits) <= 3 {
+		return digits
+	}
+	var b strings.Builder
+	lead := len(digits) % 3
+	if lead == 0 {
+		lead = 3
+	}
+	b.WriteString(digits[:lead])
+	for i := lead; i < len(digits); i += 3 {
+		b.WriteByte(',')
+		b.WriteString(digits[i : i+3])
+	}
+	return b.String()
 }
 
 func WalkLocalTotals(local string, exclude []string) (int, int64) {

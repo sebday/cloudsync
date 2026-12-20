@@ -2,6 +2,7 @@ package cloudsync
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +32,41 @@ func logLine(message string) {
 	}
 	_, _ = f.WriteString(line)
 	_ = f.Close()
+}
+
+func RecentNameFromLog(line string) string {
+	text := strings.TrimSpace(line)
+	if text == "" {
+		return ""
+	}
+	if strings.HasPrefix(text, "{") {
+		var payload struct {
+			Msg    string `json:"msg"`
+			Object string `json:"object"`
+		}
+		if json.Unmarshal([]byte(text), &payload) != nil {
+			return ""
+		}
+		if payload.Object == "" {
+			return ""
+		}
+		if !strings.Contains(payload.Msg, "Copied") && !strings.Contains(payload.Msg, "Updated") {
+			return ""
+		}
+		return filepath.Base(payload.Object)
+	}
+	if !strings.Contains(text, "Copied") && !strings.Contains(text, "Updated") {
+		return ""
+	}
+	name := text
+	if idx := strings.LastIndex(text, ":"); idx >= 0 {
+		name = strings.TrimSpace(text[idx+1:])
+	}
+	name = strings.Trim(name, `"'`)
+	if name == "" || strings.Contains(name, `"`) {
+		return ""
+	}
+	return filepath.Base(name)
 }
 
 func appendRecent(name, provider string) {
@@ -162,15 +198,23 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 	go watchPairStop(side.Pair.ID, watchDone)
 
 	errors := []string{}
-	scanner := bufio.NewScanner(stderr)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	reader := bufio.NewReaderSize(stderr, 64*1024)
+	for {
+		raw, readErr := reader.ReadString('\n')
+		if raw == "" && readErr != nil {
+			break
+		}
+		line := strings.TrimRight(raw, "\r\n")
 		if logErr == nil {
 			_, _ = logFile.WriteString(line + "\n")
 		}
 		if stats := ParseStatsLine(line); stats != nil {
-			*filesOut = TransferringSideFiles(stats, side.Pair, side.Local)
+			logText := ""
+			if logErr == nil {
+				_ = logFile.Sync()
+				logText = tailFile(TransferLogFile(), 256*1024)
+			}
+			*filesOut = ActivitySideFiles(stats, logText, side.Pair, side.Local)
 			_ = SaveStatus(CollectStatus(true, true, append([]map[string]any{}, *filesOut...), nil))
 			continue
 		}
@@ -178,21 +222,20 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 		if text == "" {
 			continue
 		}
-		logLine(text)
+		if !strings.Contains(text, `"level":"debug"`) {
+			logLine(text)
+		}
 		if strings.Contains(text, `"level":"error"`) || strings.HasPrefix(strings.ToLower(text), "error") {
 			if len(text) > 240 {
 				text = text[:240]
 			}
 			errors = append(errors, text)
 		}
-		if strings.Contains(text, "Copied") || strings.Contains(text, "Updated") {
-			name := text
-			if idx := strings.LastIndex(text, ":"); idx >= 0 {
-				name = strings.TrimSpace(text[idx+1:])
-			}
-			if name != "" {
-				appendRecent(filepath.Base(name), firstNonEmpty(side.Pair.Provider, "Google Drive"))
-			}
+		if name := RecentNameFromLog(text); name != "" {
+			appendRecent(name, firstNonEmpty(side.Pair.Provider, "Google Drive"))
+		}
+		if readErr != nil {
+			break
 		}
 	}
 	code := 0
