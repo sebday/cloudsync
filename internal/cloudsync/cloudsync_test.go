@@ -360,7 +360,7 @@ func TestActivitySideFilesShowsReadsAndTransfers(t *testing.T) {
 		"listed": float64(1200),
 		"checks": float64(340),
 		"transferring": []any{
-			map[string]any{"name": "Films/clip.mkv", "bytes": float64(50), "size": float64(100), "percentage": float64(50)},
+			map[string]any{"name": "Films/clip.mkv", "bytes": float64(50), "size": float64(100), "percentage": float64(50), "srcFs": "/mnt/external/Videos", "dstFs": "gdrive-home:Videos"},
 		},
 		"checking": []any{"Documents/notes.txt"},
 	}
@@ -372,8 +372,11 @@ func TestActivitySideFilesShowsReadsAndTransfers(t *testing.T) {
 	if len(rows) < 3 {
 		t.Fatalf("expected transfer and reading rows, got %#v", rows)
 	}
-	if rows[0]["name"] != "clip.mkv" || rows[0]["action"] != "syncing" {
-		t.Fatalf("first row should be the transfer, got %#v", rows[0])
+	if rows[0]["name"] != "clip.mkv" || rows[0]["action"] != "syncing" || rows[0]["direction"] != "up" || rows[0]["percent"] != 50 {
+		t.Fatalf("first row should be the upload, got %#v", rows[0])
+	}
+	if transferDirection(map[string]any{"srcFs": "gdrive-home:Videos", "dstFs": "/mnt/external/Videos"}) != "down" {
+		t.Fatal("expected download direction")
 	}
 	foundRead := false
 	for _, row := range rows {

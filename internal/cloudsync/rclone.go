@@ -342,7 +342,7 @@ func transferringRows(stats map[string]any, pair Pair, local string) []map[strin
 		if total > 0 {
 			detail = fmt.Sprintf("%d%% · %s of %s", percent, formatByteSize(done), formatByteSize(total))
 		}
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"path":    path,
 			"name":    filepath.Base(name),
 			"action":  "syncing",
@@ -351,9 +351,27 @@ func transferringRows(stats map[string]any, pair Pair, local string) []map[strin
 			"percent": percent,
 			"detail":  detail,
 			"pair":    pair.ID,
-		})
+		}
+		if dir := transferDirection(item); dir != "" {
+			row["direction"] = dir
+		}
+		out = append(out, row)
 	}
 	return out
+}
+
+func transferDirection(item map[string]any) string {
+	src, _ := item["srcFs"].(string)
+	dst, _ := item["dstFs"].(string)
+	srcRemote := strings.Contains(src, ":")
+	dstRemote := strings.Contains(dst, ":")
+	if !srcRemote && dstRemote {
+		return "up"
+	}
+	if srcRemote && !dstRemote {
+		return "down"
+	}
+	return ""
 }
 
 func checkingNames(stats map[string]any) []string {
