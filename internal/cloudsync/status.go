@@ -125,7 +125,7 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 	_ = ReadJSON(BootstrapFile(), &boot)
 
 	accounts := make([]map[string]any, 0, len(cfg.Pairs))
-	setupNeeded := false
+	setupNeeded := len(cfg.Pairs) == 0
 	for _, pair := range cfg.Pairs {
 		ready := remotes[pair.Remote]
 		if !ready {

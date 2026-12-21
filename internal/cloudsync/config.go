@@ -63,6 +63,7 @@ func LoadConfig() (Config, error) {
 	cfg.ClientID = raw.ClientID
 	cfg.ClientSecret = raw.ClientSecret
 	if len(raw.Pairs) == 0 {
+		cfg.Pairs = []Pair{}
 		return cfg, nil
 	}
 	cleaned := make([]Pair, 0, len(raw.Pairs))

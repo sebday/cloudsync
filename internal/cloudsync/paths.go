@@ -75,24 +75,7 @@ type Pair struct {
 }
 
 func DefaultPairs() []Pair {
-	return []Pair{
-		{
-			ID:       "home",
-			Name:     "Home",
-			Email:    "sebday@gmail.com",
-			Provider: "Google Drive",
-			Remote:   "gdrive-home",
-			Local:    "/mnt/internal",
-		},
-		{
-			ID:       "work",
-			Name:     "Work",
-			Email:    "seb@day.marketing",
-			Provider: "Google Drive",
-			Remote:   "gdrive-work",
-			Local:    "/home/seb/GoogleWork",
-		},
-	}
+	return []Pair{}
 }
 
 const DefaultFilters = `# CloudSync rclone filters. One rule per line.

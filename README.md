@@ -34,34 +34,19 @@ make install
 
 ## Setup
 
-The first command that needs config writes `~/.config/cloudsync/config.json`. Replace the generated pairs with your own accounts and local folders:
-
-```json
-{
-  "intervalSec": 120,
-  "pairs": [
-    {
-      "id": "home",
-      "name": "Home",
-      "email": "you@example.com",
-      "provider": "Google Drive",
-      "remote": "gdrive-home",
-      "local": "/home/you/GoogleDrive"
-    }
-  ]
-}
-```
-
-Then sign in, check what the first sync would do, and run the initial two-way sync:
+The first command that needs config writes `~/.config/cloudsync/config.json` with no accounts. Add each Google Drive account you want to sync, then sign in. Google’s sign-in page is where you choose the account.
 
 ```bash
 cloudsync set-client YOUR_CLIENT_ID YOUR_CLIENT_SECRET
+cloudsync add Home ~/GoogleDrive
 cloudsync connect home
 cloudsync dry-run home
 cloudsync bootstrap home
 cloudsync start
 systemctl --user enable cloudsync
 ```
+
+`cloudsync add <name> [local-folder]` creates the account entry and local folder. If you omit the folder, the first account uses `~/GoogleDrive`. After sign-in, CloudSync stores the Google email for that account. Add more accounts the same way. `cloudsync remove <id>` drops an account from the config and leaves the local folder in place.
 
 `bootstrap` is the first two-way sync. Stop the daemon before running it. Live sync stays off for an account until that account has been bootstrapped.
 
@@ -73,6 +58,9 @@ Config and rclone credentials live in `~/.config/cloudsync/`. Logs and sync stat
 cloudsync status
 cloudsync start
 cloudsync stop
+cloudsync add Home ~/GoogleDrive
+cloudsync remove home
+cloudsync connect home
 cloudsync pause
 cloudsync resume
 cloudsync pause home

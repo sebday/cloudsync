@@ -15,7 +15,7 @@ import (
 
 func Main(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|connect|set-client|folders|set-folder|dry-run|bootstrap|sync|open")
+		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|add|remove|connect|set-client|folders|set-folder|dry-run|bootstrap|sync|open")
 		return 1
 	}
 	var err error
@@ -41,6 +41,22 @@ func Main(args []string) int {
 			pair = args[1]
 		}
 		code, err = cmdResume(pair)
+	case "add":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: cloudsync add <name> [local-folder]")
+			return 1
+		}
+		local := ""
+		if len(args) > 2 {
+			local = args[2]
+		}
+		code, err = cmdAdd(args[1], local)
+	case "remove":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: cloudsync remove <pair>")
+			return 1
+		}
+		code, err = cmdRemove(args[1])
 	case "connect":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: cloudsync connect <pair>")
@@ -233,6 +249,26 @@ func cmdResume(pairID string) (int, error) {
 	return 0, nil
 }
 
+func cmdAdd(name, local string) (int, error) {
+	pair, err := AddPair(name, local)
+	if err != nil {
+		return 1, err
+	}
+	fmt.Printf("added %s\n", pair.ID)
+	fmt.Printf("local %s\n", pair.Local)
+	fmt.Printf("connect with: cloudsync connect %s\n", pair.ID)
+	return 0, nil
+}
+
+func cmdRemove(pairID string) (int, error) {
+	if err := RemovePair(pairID); err != nil {
+		return 1, err
+	}
+	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
+	fmt.Println("removed")
+	return 0, nil
+}
+
 func cmdConnect(pairID string) (int, error) {
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -245,9 +281,12 @@ func cmdConnect(pairID string) (int, error) {
 	if !RcloneAvailable() {
 		return 1, fmt.Errorf("rclone not found")
 	}
-	fmt.Printf("Sign in to Google Drive for %s…\n", firstNonEmpty(pair.Email, pair.ID))
+	fmt.Printf("Sign in to Google Drive for %s…\n", firstNonEmpty(pair.Name, pair.ID))
 	if err := CreateDriveRemote(pair.Remote, cfg.ClientID, cfg.ClientSecret); err != nil {
 		return 1, err
+	}
+	if err := RefreshPairEmail(pair.ID); err != nil {
+		fmt.Fprintf(os.Stderr, "connected, but the Google account email could not be read: %v\n", err)
 	}
 	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
 	fmt.Println("connected")

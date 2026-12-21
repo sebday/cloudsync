@@ -18,12 +18,78 @@ func TestDefaultFiltersKeepAccessMarker(t *testing.T) {
 	}
 }
 
+func TestDefaultConfigHasNoAccounts(t *testing.T) {
+	cfg := DefaultConfig()
+	if len(cfg.Pairs) != 0 {
+		t.Fatalf("default config should start with no accounts, got %+v", cfg.Pairs)
+	}
+}
+
+func TestAddAndRemovePair(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	local := filepath.Join(t.TempDir(), "Drive")
+	pair, err := AddPair("Work Drive", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pair.ID != "work-drive" || pair.Remote != "gdrive-work-drive" || pair.Local != local || pair.Email != "" {
+		t.Fatalf("unexpected pair: %+v", pair)
+	}
+	if _, err := os.Stat(local); err != nil {
+		t.Fatal("local folder should be created")
+	}
+	second, err := AddPair("Work Drive", filepath.Join(t.TempDir(), "Other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != "work-drive-2" {
+		t.Fatalf("duplicate name should get a unique id, got %s", second.ID)
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Pairs) != 2 {
+		t.Fatalf("expected 2 accounts, got %+v", loaded.Pairs)
+	}
+	if err := RemovePair("work-drive"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Pairs) != 1 || loaded.Pairs[0].ID != "work-drive-2" {
+		t.Fatalf("remove left %+v", loaded.Pairs)
+	}
+}
+
+func TestLoadConfigKeepsEmptyAccounts(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	if err := WriteJSON(ConfigFile(), Config{IntervalSec: 120, Pairs: []Pair{}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Pairs) != 0 {
+		t.Fatalf("empty account list was replaced: %+v", cfg.Pairs)
+	}
+}
+
 func TestBisyncArgs(t *testing.T) {
-	pair := DefaultPairs()[0]
+	pair := Pair{Local: "/tmp/GoogleDrive", Remote: "gdrive-home"}
 	args := strings.Join(BisyncArgs(pair, true, true), " ")
 	for _, needle := range []string{
 		"bisync",
-		"/mnt/internal",
+		"/tmp/GoogleDrive",
 		"gdrive-home:",
 		"--filters-file",
 		"--check-access",
