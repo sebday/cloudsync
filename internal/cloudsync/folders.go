@@ -314,6 +314,74 @@ func validateFolderLocation(cfg Config, pair Pair, folder, dest string) error {
 	return nil
 }
 
+func validateRootLocation(cfg Config, pair Pair, dest string) error {
+	for _, other := range cfg.Pairs {
+		if other.ID == pair.ID {
+			continue
+		}
+		if other.Local == dest || pathInside(dest, other.Local) || pathInside(other.Local, dest) {
+			return fmt.Errorf("%s overlaps %s", dest, other.Local)
+		}
+		for _, path := range other.FolderLocals {
+			if path == dest || pathInside(dest, path) || pathInside(path, dest) {
+				return fmt.Errorf("%s overlaps %s", dest, path)
+			}
+		}
+	}
+	for _, path := range pair.FolderLocals {
+		if path == dest || pathInside(dest, path) || pathInside(path, dest) {
+			return fmt.Errorf("%s overlaps %s", dest, path)
+		}
+	}
+	if st, err := os.Stat(dest); err == nil {
+		if !st.IsDir() {
+			return fmt.Errorf("%s is not a folder", dest)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	parent := filepath.Dir(dest)
+	if st, err := os.Stat(parent); err != nil || !st.IsDir() {
+		return fmt.Errorf("%s is not available", parent)
+	}
+	return nil
+}
+
+func SetRootLocation(pairID, dest string) error {
+	if bisyncRunning() {
+		return fmt.Errorf("stop CloudSync sync before changing an account location")
+	}
+	cfg, err := EnsureConfig()
+	if err != nil {
+		return err
+	}
+	pair := PairByID(cfg, pairID)
+	if pair == nil {
+		return fmt.Errorf("unknown pair: %s", pairID)
+	}
+	dest, err = cleanFolderPath(dest)
+	if err != nil {
+		return err
+	}
+	if dest == pair.Local {
+		return nil
+	}
+	if err := validateRootLocation(cfg, *pair, dest); err != nil {
+		return err
+	}
+	if err := ensureFolderLocation(dest); err != nil {
+		return err
+	}
+	pair.Local = dest
+	pair.NeedsResync = true
+	if err := SaveConfig(cfg); err != nil {
+		return err
+	}
+	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
+	return nil
+}
+
 func SetFolderLocation(pairID, folder, dest string) error {
 	folder = strings.TrimSpace(folder)
 	if !validFolderName(folder) {

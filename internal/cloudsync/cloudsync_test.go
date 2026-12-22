@@ -490,3 +490,47 @@ func TestSetFolderIncludedClearsRelocatedSyncMarker(t *testing.T) {
 		t.Fatal("excluding a relocated folder should clear its sync marker")
 	}
 }
+
+func TestSetRootLocation(t *testing.T) {
+	if bisyncRunning() {
+		t.Skip("live bisync is running")
+	}
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("CLOUDSYNC_CONFIG", configDir)
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+
+	workDir := filepath.Join(root, "GoogleWork")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Pairs: []Pair{
+		{ID: "home", Local: filepath.Join(root, "old-home"), Remote: "gdrive-home"},
+		{ID: "work", Local: workDir, Remote: "gdrive-work"},
+	}}
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetRootLocation("home", "relative/path"); err == nil {
+		t.Fatal("expected error for relative path")
+	}
+	if err := SetRootLocation("home", workDir); err == nil {
+		t.Fatal("expected error when overlapping another pair")
+	}
+	dest := filepath.Join(root, "GoogleHome")
+	if err := SetRootLocation("home", dest); err != nil {
+		t.Fatalf("SetRootLocation failed: %v", err)
+	}
+	if st, err := os.Stat(dest); err != nil || !st.IsDir() {
+		t.Fatalf("expected destination directory %s to be created", dest)
+	}
+	loaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Pairs[0].Local != dest || !loaded.Pairs[0].NeedsResync {
+		t.Fatalf("unexpected pair after SetRootLocation: %+v", loaded.Pairs[0])
+	}
+}

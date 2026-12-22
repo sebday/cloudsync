@@ -15,7 +15,7 @@ import (
 
 func Main(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|connect|set-client|folders|set-folder|dry-run|bootstrap|sync|open")
+		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|connect|set-client|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
 		return 1
 	}
 	var err error
@@ -87,6 +87,12 @@ func Main(args []string) int {
 			dest = args[4]
 		}
 		code, err = cmdSetFolder(args[1], args[2], args[3], dest)
+	case "set-root":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: cloudsync set-root <pair> <dir>")
+			return 1
+		}
+		code, err = cmdSetRoot(args[1], args[2])
 	case "open":
 		pair := ""
 		if len(args) > 1 {
@@ -466,6 +472,7 @@ func cmdFolders(pairID string) (int, error) {
 	payload := map[string]any{
 		"ok":      true,
 		"pair":    pair.ID,
+		"local":   pair.Local,
 		"folders": folders,
 	}
 	data, err := json.Marshal(payload)
@@ -495,6 +502,13 @@ func cmdSetFolder(pairID, folder, mode, dest string) (int, error) {
 		}
 	default:
 		return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> include|exclude|path [dir]")
+	}
+	return cmdFolders(pairID)
+}
+
+func cmdSetRoot(pairID, dest string) (int, error) {
+	if err := SetRootLocation(pairID, dest); err != nil {
+		return 1, err
 	}
 	return cmdFolders(pairID)
 }
