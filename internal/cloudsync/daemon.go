@@ -2,6 +2,7 @@ package cloudsync
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,11 +17,12 @@ import (
 )
 
 var (
-	stopCh      = make(chan struct{})
-	currentMu   sync.Mutex
-	currentProc *exec.Cmd
-	currentPair string
-	currentDone chan struct{}
+	stopCh        = make(chan struct{})
+	currentMu     sync.Mutex
+	currentProc   *exec.Cmd
+	currentCancel context.CancelFunc
+	currentPair   string
+	currentDone   chan struct{}
 )
 
 func logLine(message string) {
@@ -116,9 +118,19 @@ func CurrentPair() string {
 func StopCurrent() {
 	currentMu.Lock()
 	proc := currentProc
+	cancel := currentCancel
 	done := currentDone
 	currentMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if proc == nil || proc.Process == nil {
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(8 * time.Second):
+			}
+		}
 		return
 	}
 	_ = proc.Process.Signal(syscall.SIGTERM)
@@ -145,7 +157,10 @@ func StopCurrent() {
 	}
 }
 
-func runPair(pair Pair, filesOut *[]map[string]any) string {
+func runPair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
+	if pair.Engine == "drive" {
+		return runDrivePair(cfg, pair, filesOut)
+	}
 	if len(pairFilterNames(pair)) > 0 {
 		if err := WritePairFilters(pair); err != nil {
 			return err.Error()
@@ -164,6 +179,59 @@ func runPair(pair Pair, filesOut *[]map[string]any) string {
 	}
 	_ = ClearNeedsResync(pair.ID)
 	_ = SaveFiltersHash(pair)
+	return ""
+}
+
+func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
+	client, err := NewDriveClientForPair(cfg, pair)
+	if err != nil {
+		return fmt.Sprintf("%s: %v", pair.ID, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	currentMu.Lock()
+	currentCancel = cancel
+	currentPair = pair.ID
+	currentDone = done
+	currentMu.Unlock()
+
+	watchDone := make(chan struct{})
+	go watchPairStop(pair.ID, watchDone)
+
+	report, syncErr := SyncDrivePair(ctx, client, pair, DriveSyncOptions{
+		OnActivity: func(files []map[string]any) {
+			*filesOut = files
+			_ = SaveStatus(CollectStatus(true, true, append([]map[string]any{}, files...), nil))
+		},
+		OnEvent: func(action, relPath string) {
+			logLine(fmt.Sprintf("drive[%s] %s %s", pair.ID, action, relPath))
+		},
+		CheckStop: func() bool {
+			return stopping() || Paused() || PairPaused(pair.ID)
+		},
+	})
+
+	close(watchDone)
+	cancel()
+	close(done)
+	currentMu.Lock()
+	currentCancel = nil
+	currentPair = ""
+	currentDone = nil
+	currentMu.Unlock()
+	*filesOut = nil
+
+	if stopping() || Paused() || PairPaused(pair.ID) {
+		return ""
+	}
+	if syncErr != nil {
+		return fmt.Sprintf("%s: %v", pair.ID, syncErr)
+	}
+	if report.Adopted+report.Downloaded+report.Uploaded+report.Moved+report.Trashed+report.Conflicts > 0 {
+		logLine(fmt.Sprintf("drive[%s] done: adopted=%d down=%d up=%d moved=%d trashed=%d conflicts=%d",
+			pair.ID, report.Adopted, report.Downloaded, report.Uploaded, report.Moved, report.Trashed, report.Conflicts))
+	}
+	_ = ClearNeedsResync(pair.ID)
 	return ""
 }
 
@@ -340,7 +408,7 @@ func Loop() error {
 				errors = append(errors, firstNonEmpty(pair.Email, pair.ID)+": Google Drive is not signed in")
 				continue
 			}
-			if !Bootstrapped(pair.ID) {
+			if pair.Engine != "drive" && !Bootstrapped(pair.ID) {
 				errors = append(errors, pair.ID+": run cloudsync bootstrap before live sync")
 				continue
 			}
@@ -352,7 +420,7 @@ func Loop() error {
 				continue
 			}
 			_ = SaveStatus(CollectStatus(true, true, files, errors))
-			if err := runPair(pair, &files); err != "" {
+			if err := runPair(cfg, pair, &files); err != "" {
 				errors = append(errors, err)
 				logLine(err)
 			}

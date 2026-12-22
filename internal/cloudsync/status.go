@@ -131,7 +131,7 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 		if !ready {
 			setupNeeded = true
 		}
-		bootstrapped := boot[pair.ID] != nil && boot[pair.ID] != false
+		bootstrapped := (boot[pair.ID] != nil && boot[pair.ID] != false) || pair.Engine == "drive"
 		if ready && !bootstrapped {
 			setupNeeded = true
 		}
@@ -146,6 +146,7 @@ func CollectStatus(daemon, syncing bool, files []map[string]any, errors []string
 			"name":         firstNonEmpty(pair.Name, pair.ID),
 			"local":        pair.Local,
 			"remote":       RemoteSpec(pair),
+			"engine":       firstNonEmpty(pair.Engine, "bisync"),
 			"ready":        ready,
 			"bootstrapped": bootstrapped,
 			"state":        state,

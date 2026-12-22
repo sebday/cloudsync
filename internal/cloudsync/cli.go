@@ -1,6 +1,7 @@
 package cloudsync
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +16,7 @@ import (
 
 func Main(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|connect|set-client|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
+		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
 		return 1
 	}
 	var err error
@@ -53,6 +54,12 @@ func Main(args []string) int {
 			return 1
 		}
 		code, err = cmdSetClient(args[1], args[2])
+	case "set-engine":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: cloudsync set-engine <pair> drive|bisync")
+			return 1
+		}
+		code, err = cmdSetEngine(args[1], args[2])
 	case "dry-run":
 		pair := ""
 		if len(args) > 1 {
@@ -274,6 +281,51 @@ func cmdSetClient(clientID, clientSecret string) (int, error) {
 	return 0, nil
 }
 
+func cmdSetEngine(pairID, engine string) (int, error) {
+	engine = strings.ToLower(strings.TrimSpace(engine))
+	if engine != "drive" && engine != "bisync" {
+		return 1, fmt.Errorf("engine must be drive or bisync")
+	}
+	if bisyncRunning() {
+		return 1, fmt.Errorf("stop CloudSync sync before changing engine")
+	}
+	cfg, err := EnsureConfig()
+	if err != nil {
+		return 1, err
+	}
+	pair := PairByID(cfg, pairID)
+	if pair == nil {
+		return 1, fmt.Errorf("unknown pair: %s", pairID)
+	}
+	pair.Engine = engine
+	if err := SaveConfig(cfg); err != nil {
+		return 1, err
+	}
+	_ = SaveStatus(CollectStatus(DaemonRunning(), false, nil, nil))
+	fmt.Printf("%s: engine set to %s\n", pair.ID, engine)
+	return 0, nil
+}
+
+func runDriveCLI(cfg Config, pair Pair, dryRun bool) error {
+	client, err := NewDriveClientForPair(cfg, pair)
+	if err != nil {
+		return err
+	}
+	report, err := SyncDrivePair(context.Background(), client, pair, DriveSyncOptions{
+		DryRun: dryRun,
+		OnEvent: func(action, rel string) {
+			fmt.Printf("  %s: %s\n", action, rel)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s (%s): adopted=%d downloaded=%d uploaded=%d moved=%d trashed=%d conflicts=%d\n",
+		pair.ID, map[bool]string{true: "dry-run", false: "synced"}[dryRun],
+		report.Adopted, report.Downloaded, report.Uploaded, report.Moved, report.Trashed, report.Conflicts)
+	return nil
+}
+
 func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 	if bisyncRunning() {
 		return 1, fmt.Errorf("a CloudSync bisync is already running")
@@ -364,6 +416,12 @@ func cmdDryRun(pairID string) (int, error) {
 			continue
 		}
 		fmt.Printf("== dry-run %s ==\n", pair.ID)
+		if pair.Engine == "drive" {
+			if err := runDriveCLI(cfg, pair, true); err != nil {
+				return 1, err
+			}
+			continue
+		}
 		rc, err := printBisync(pair, true, !Bootstrapped(pair.ID))
 		if err != nil {
 			return 1, err
@@ -395,6 +453,13 @@ func cmdBootstrap(pairID string) (int, error) {
 			return 1, fmt.Errorf("%s: not signed in", pair.ID)
 		}
 		fmt.Printf("== bootstrap %s ==\n", pair.ID)
+		if pair.Engine == "drive" {
+			_ = os.Remove(DriveStateFile(pair.ID))
+			if err := runDriveCLI(cfg, pair, false); err != nil {
+				return 1, err
+			}
+			continue
+		}
 		rc, err := printBisync(pair, false, true)
 		if err != nil {
 			return 1, err
@@ -428,6 +493,12 @@ func cmdSync(pairID string) (int, error) {
 	}
 	code := 0
 	for _, pair := range pairs {
+		if pair.Engine == "drive" {
+			if err := runDriveCLI(cfg, pair, false); err != nil {
+				return 1, err
+			}
+			continue
+		}
 		if !Bootstrapped(pair.ID) {
 			fmt.Fprintf(os.Stderr, "%s: run cloudsync bootstrap before live sync\n", pair.ID)
 			code = 1

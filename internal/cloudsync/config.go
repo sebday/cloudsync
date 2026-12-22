@@ -81,14 +81,19 @@ func LoadConfig() (Config, error) {
 		if provider == "" {
 			provider = "Google Drive"
 		}
+		engine := strings.ToLower(strings.TrimSpace(item.Engine))
+		if engine != "drive" && engine != "bisync" {
+			engine = ""
+		}
 		cleaned = append(cleaned, Pair{
-			ID:          id,
-			Name:        name,
-			Email:       item.Email,
-			Provider:    provider,
-			Remote:      remote,
-			RemotePath:  item.RemotePath,
+			ID:           id,
+			Name:         name,
+			Email:        item.Email,
+			Provider:     provider,
+			Remote:       remote,
+			RemotePath:   item.RemotePath,
 			Local:        expandHome(local),
+			Engine:       engine,
 			Exclude:      cleanExclude(item.Exclude),
 			FolderLocals: cleanFolderLocals(item.FolderLocals),
 			NeedsResync:  item.NeedsResync,

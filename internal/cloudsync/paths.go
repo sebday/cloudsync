@@ -62,13 +62,14 @@ func FolderSyncFile(pairID, folder string) string {
 }
 
 type Pair struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Email       string   `json:"email"`
-	Provider    string   `json:"provider"`
-	Remote      string   `json:"remote"`
-	RemotePath  string   `json:"remotePath"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Email        string            `json:"email"`
+	Provider     string            `json:"provider"`
+	Remote       string            `json:"remote"`
+	RemotePath   string            `json:"remotePath"`
 	Local        string            `json:"local"`
+	Engine       string            `json:"engine,omitempty"`
 	Exclude      []string          `json:"exclude,omitempty"`
 	FolderLocals map[string]string `json:"folderLocals,omitempty"`
 	NeedsResync  bool              `json:"needsResync,omitempty"`
