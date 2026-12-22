@@ -384,39 +384,13 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 		if err := EnsureSideCheckFiles(side, !dryRun); err != nil {
 			return 1, err
 		}
-		sideResync := resync || sideNeedsResync(side, false)
-		cmd := rcloneCmd(BisyncSideArgs(side, dryRun, sideResync)...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if !dryRun {
-			if logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); logErr == nil {
-				cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
-				cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
-				err := cmd.Run()
-				_ = logFile.Close()
-				if err != nil {
-					if exit, ok := err.(*exec.ExitError); ok {
-						if exit.ExitCode() == 7 {
-							MarkSideNeedsResync(side)
-						}
-						return exit.ExitCode(), nil
-					}
-					return 1, err
-				}
-			} else if err := cmd.Run(); err != nil {
-				if exit, ok := err.(*exec.ExitError); ok {
-					if exit.ExitCode() == 7 {
-						MarkSideNeedsResync(side)
-					}
-					return exit.ExitCode(), nil
-				}
-				return 1, err
-			}
-		} else if err := cmd.Run(); err != nil {
-			if exit, ok := err.(*exec.ExitError); ok {
-				return exit.ExitCode(), nil
-			}
-			return 1, err
+		sideResync := resync || prepareSideResync(side, false)
+		sideCode, sideErr := runCLIBisync(side, dryRun, sideResync)
+		if sideErr != nil {
+			return 1, sideErr
+		}
+		if sideCode != 0 {
+			return sideCode, nil
 		}
 		if !dryRun && side.Folder != "" {
 			_ = MarkFolderSynced(pair.ID, side.Folder)
@@ -427,6 +401,42 @@ func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 		_ = SaveFiltersHash(pair)
 	}
 	return code, nil
+}
+
+func runCLIBisync(side SyncSide, dryRun, resync bool) (int, error) {
+	for attempt := 0; attempt < 32; attempt++ {
+		cmd := rcloneCmd(BisyncSideArgs(side, dryRun, resync)...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		var logFile *os.File
+		if !dryRun {
+			if opened, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); logErr == nil {
+				logFile = opened
+				cmd.Stdout = io.MultiWriter(os.Stdout, logFile)
+				cmd.Stderr = io.MultiWriter(os.Stderr, logFile)
+			}
+		}
+		err := cmd.Run()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		if err == nil {
+			return 0, nil
+		}
+		exit, ok := err.(*exec.ExitError)
+		if !ok {
+			return 1, err
+		}
+		if !dryRun && logFile != nil && rememberAbusiveFromLog(side, tailFile(TransferLogFile(), 2*1024*1024)) > 0 {
+			resync = true
+			continue
+		}
+		if exit.ExitCode() == 7 {
+			MarkSideNeedsResync(side)
+		}
+		return exit.ExitCode(), nil
+	}
+	return 1, fmt.Errorf("%s: too many Google-blocked files in one sync", side.Pair.ID)
 }
 
 func selectedPairs(cfg Config, pairID string) ([]Pair, error) {

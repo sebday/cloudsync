@@ -85,7 +85,9 @@ func TestLoadConfigKeepsEmptyAccounts(t *testing.T) {
 }
 
 func TestBisyncArgs(t *testing.T) {
-	pair := Pair{Local: "/tmp/GoogleDrive", Remote: "gdrive-home"}
+	t.Setenv("CLOUDSYNC_CONFIG", t.TempDir())
+	t.Setenv("CLOUDSYNC_STATE", t.TempDir())
+	pair := Pair{ID: "home", Local: "/tmp/GoogleDrive", Remote: "gdrive-home"}
 	args := strings.Join(BisyncArgs(pair, true, true), " ")
 	for _, needle := range []string{
 		"bisync",

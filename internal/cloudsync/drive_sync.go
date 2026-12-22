@@ -213,6 +213,9 @@ func syncDriveInitial(
 		}
 
 		// Missing locally -> queue for concurrent download.
+		if blockedFile(pair.ID, rel) {
+			continue
+		}
 		report.Downloaded++
 		recordAction(&report, opts, "download", rel)
 		if !opts.DryRun {
@@ -615,6 +618,9 @@ func syncDriveIncremental(
 		}
 
 		// Local clean or missing -> queue remote revision download!
+		if blockedFile(pair.ID, newRel) {
+			continue
+		}
 		report.Downloaded++
 		recordAction(&report, opts, "download", newRel)
 		if !opts.DryRun {
@@ -705,6 +711,9 @@ func syncDriveIncremental(
 		// Pre-check remote version before trashing: if Drive moved ahead, re-download instead!
 		meta, err := client.GetFileMeta(ctx, it.ID)
 		if err == nil && !meta.Trashed && meta.Version != 0 && meta.Version != it.RemoteVersion {
+			if blockedFile(pair.ID, it.RelPath) {
+				continue
+			}
 			report.Downloaded++
 			recordAction(&report, opts, "download", it.RelPath)
 			if !opts.DryRun {
@@ -1216,6 +1225,12 @@ func runDownloadPool(
 				item, err := downloadToLocal(poolCtx, client, pair, job.rf, job.rel, opts.Now, tracker.reporter(pair, job.rel, full, "downloading"))
 				tracker.finish(job.rel)
 				if err != nil {
+					if isDriveAbuseError(err) {
+						stateMu.Lock()
+						rememberDriveAbuse(pair, job.rel)
+						stateMu.Unlock()
+						continue
+					}
 					stateMu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -1350,6 +1365,10 @@ func downloadAndRecord(
 	full := localPathForRel(pair, rel)
 	item, err := downloadToLocal(ctx, client, pair, rf, rel, opts.Now, makeProgressReporter(pair, rel, full, "downloading", opts.OnActivity))
 	if err != nil {
+		if isDriveAbuseError(err) {
+			rememberDriveAbuse(pair, rel)
+			return nil
+		}
 		return err
 	}
 	state.Items[item.ID] = item

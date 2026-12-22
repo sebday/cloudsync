@@ -20,12 +20,13 @@ import (
 )
 
 type mockDriveHub struct {
-	mu      sync.Mutex
-	rootID  string
-	nextID  int
-	files   map[string]DriveFile
-	blobs   map[string][]byte
-	changes []DriveChange
+	mu           sync.Mutex
+	rootID       string
+	nextID       int
+	files        map[string]DriveFile
+	blobs        map[string][]byte
+	changes      []DriveChange
+	failDownload map[string]error
 }
 
 func newMockDriveHub() *mockDriveHub {
@@ -152,6 +153,10 @@ func (m *mockDriveHub) GetFileMeta(_ context.Context, fileID string) (DriveFile,
 
 func (m *mockDriveHub) DownloadFile(_ context.Context, fileID string, dst io.Writer, onProgress ProgressFunc) error {
 	m.mu.Lock()
+	if err := m.failDownload[fileID]; err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	data, ok := m.blobs[fileID]
 	m.mu.Unlock()
 	if !ok {
@@ -680,5 +685,40 @@ func TestDriveInotifyWatcher(t *testing.T) {
 	dirty := dw.TakeDirty()
 	if !dirty["home"] {
 		t.Fatalf("expected home dirty after real write, got %+v", dirty)
+	}
+}
+
+func TestDriveSyncSkipsGoogleBlockedFile(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	hub := newMockDriveHub()
+	hub.failDownload = map[string]error{}
+	good := hub.seedFile("keep.txt", hub.rootID, []byte("keep me"))
+	bad := hub.seedFile("blocked.zip", hub.rootID, []byte("nope"))
+	hub.failDownload[bad.ID] = fmt.Errorf("download %s failed (403): cannotDownloadAbusiveFile", bad.ID)
+
+	root := t.TempDir()
+	pair := Pair{ID: "home", Name: "Home", Local: root, Engine: "drive"}
+	report, err := SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{Hostname: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep.txt")); err != nil {
+		t.Fatal("other files should still download")
+	}
+	if _, err := os.Stat(filepath.Join(root, "blocked.zip")); !os.IsNotExist(err) {
+		t.Fatal("blocked file should not be downloaded")
+	}
+	if !blockedFile(pair.ID, "blocked.zip") {
+		t.Fatal("blocked file should be remembered")
+	}
+	if report.Downloaded < 1 {
+		t.Fatalf("expected the other file to download, got %+v", report)
+	}
+	_ = good
+
+	hub.failDownload[bad.ID] = fmt.Errorf("download should not be retried")
+	if _, err := SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{Hostname: "test"}); err != nil {
+		t.Fatal(err)
 	}
 }

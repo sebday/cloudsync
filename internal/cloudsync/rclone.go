@@ -106,10 +106,11 @@ func SyncSides(pair Pair) []SyncSide {
 }
 
 func sideFilters(side SyncSide) string {
-	if side.Folder == "" {
-		return FiltersFor(side.Pair)
+	path, err := WriteRuntimeFilters(side)
+	if err == nil && path != "" {
+		return path
 	}
-	return FiltersFile()
+	return baseSideFilters(side)
 }
 
 func sideNeedsResync(side SyncSide, force bool) bool {

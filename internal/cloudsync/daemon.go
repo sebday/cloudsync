@@ -203,7 +203,7 @@ func runPair(cfg Config, pair Pair, filesOut *[]map[string]any, remoteOnly bool,
 		}
 	}
 	for _, side := range SyncSides(pair) {
-		if err := runSide(side, false, sideNeedsResync(side, false), filesOut); err != "" {
+		if err := runSide(side, false, prepareSideResync(side, false), filesOut); err != "" {
 			return err, false
 		}
 		if Paused() || PairPaused(pair.ID) {
@@ -287,11 +287,22 @@ func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any, remoteOnly 
 }
 
 func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) string {
+	for attempt := 0; attempt < 32; attempt++ {
+		errMsg, retry := runSideOnce(side, dryRun, resync, filesOut)
+		if !retry {
+			return errMsg
+		}
+		resync = true
+	}
+	return side.Pair.ID + ": too many Google-blocked files in one sync"
+}
+
+func runSideOnce(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) (string, bool) {
 	if bisyncRunning() {
-		return "a CloudSync bisync is already running"
+		return "a CloudSync bisync is already running", false
 	}
 	if err := EnsureSideCheckFiles(side, true); err != nil {
-		return err.Error()
+		return err.Error(), false
 	}
 	cmd := rcloneCmd(BisyncSideArgs(side, dryRun, resync)...)
 	logFile, logErr := os.OpenFile(TransferLogFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -300,11 +311,11 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return err.Error()
+		return err.Error(), false
 	}
 	cmd.Stdout = os.Stdout
 	if err := cmd.Start(); err != nil {
-		return err.Error()
+		return err.Error(), false
 	}
 	done := make(chan struct{})
 	currentMu.Lock()
@@ -374,13 +385,19 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 	currentMu.Unlock()
 	*filesOut = nil
 	if Paused() || PairPaused(side.Pair.ID) {
-		return ""
+		return "", false
 	}
 	if code == 0 {
 		if side.Folder != "" {
 			_ = MarkFolderSynced(side.Pair.ID, side.Folder)
 		}
-		return ""
+		return "", false
+	}
+	if !dryRun && logErr == nil {
+		_ = logFile.Sync()
+		if rememberAbusiveFromLog(side, tailFile(TransferLogFile(), 2*1024*1024)) > 0 {
+			return "", true
+		}
 	}
 	label := side.Pair.ID
 	if side.Folder != "" {
@@ -388,12 +405,12 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 	}
 	if code == 7 {
 		MarkSideNeedsResync(side)
-		return label + ": bisync needs a bootstrap resync"
+		return label + ": bisync needs a bootstrap resync", false
 	}
 	if len(errors) > 0 {
-		return errors[len(errors)-1]
+		return errors[len(errors)-1], false
 	}
-	return fmt.Sprintf("%s: rclone bisync exited %d", label, code)
+	return fmt.Sprintf("%s: rclone bisync exited %d", label, code), false
 }
 
 func Loop() error {

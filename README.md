@@ -79,6 +79,7 @@ cloudsync open home
 ## Notes
 
 - Drive deletes go to Google Drive trash. Local deletes are permanent.
+- If Google refuses a file as malware or spam, CloudSync skips that file and keeps syncing the rest. The skipped path is stored in the sync state, not in the account filters.
 - Changing included or excluded folders triggers a resync on the next pass for that account.
 - Stop any other two-way Drive client for the same folders before bootstrap or live sync.
 - `cloudsync status` prints JSON for panels and scripts.

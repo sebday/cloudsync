@@ -118,7 +118,12 @@ func ClearFolderSynced(pairID, folder string) {
 }
 
 func filtersDigest(pair Pair) (string, error) {
-	raw, err := os.ReadFile(FiltersFor(pair))
+	side := SyncSide{Pair: pair, Local: pair.Local, Remote: RemoteSpec(pair)}
+	path, err := WriteRuntimeFilters(side)
+	if err != nil {
+		path = FiltersFor(pair)
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
