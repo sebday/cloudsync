@@ -354,6 +354,35 @@ func RecordDriveEvent(pairID, action, relPath, fileID string) {
 		)`, pairID, pairID)
 }
 
+// DrivePairTotals returns the synced file count and total bytes for a Drive pair
+// directly from SQLite in <1ms without walking the filesystem.
+func DrivePairTotals(pairID string) (int, int64, bool) {
+	if pairID == "" {
+		return 0, 0, false
+	}
+	if _, err := os.Stat(DriveDBFile()); os.IsNotExist(err) {
+		return 0, 0, false
+	}
+	db, err := openDriveDB()
+	if err != nil {
+		return 0, 0, false
+	}
+	defer db.Close()
+	var hasPair int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pairs WHERE pair_id = ?`, pairID).Scan(&hasPair); err != nil || hasPair == 0 {
+		return 0, 0, false
+	}
+	var count int
+	var totalBytes int64
+	if err := db.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(local_size), 0) FROM items WHERE pair_id = ? AND is_dir = 0`,
+		pairID,
+	).Scan(&count, &totalBytes); err != nil {
+		return 0, 0, false
+	}
+	return count, totalBytes, true
+}
+
 func (s *DriveState) ByRelPath() map[string]*DriveItem {
 	out := make(map[string]*DriveItem, len(s.Items))
 	for _, it := range s.Items {

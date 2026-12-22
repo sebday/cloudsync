@@ -577,3 +577,108 @@ func TestDriveStateSQLiteMigrationAndDelta(t *testing.T) {
 		t.Fatalf("expected empty state after reset, got %+v", empty)
 	}
 }
+
+func TestDriveParallelPoolAndSQLiteTotals(t *testing.T) {
+	hub := newMockDriveHub()
+	docs := hub.seedDir("Batch", "")
+	for i := 0; i < 20; i++ {
+		hub.seedFile(fmt.Sprintf("item-%02d.txt", i), docs.ID, []byte(fmt.Sprintf("payload-%02d", i)))
+	}
+
+	dir := t.TempDir()
+	t.Setenv("CLOUDSYNC_STATE", t.TempDir())
+	pair := Pair{ID: "work", Name: "Work", Local: dir, Engine: "drive"}
+
+	// Concurrent initial download of 20 files across 6 workers.
+	rep, err := SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{
+		Hostname:    "laptop",
+		Concurrency: 6,
+	})
+	if err != nil {
+		t.Fatalf("parallel initial download: %v", err)
+	}
+	if rep.Downloaded != 20 || rep.Conflicts != 0 {
+		t.Fatalf("expected 20 downloaded, got %+v", rep)
+	}
+	count, totalBytes, ok := DrivePairTotals("work")
+	if !ok || count != 20 || totalBytes != 200 {
+		t.Fatalf("DrivePairTotals = (%d, %d, %v), want (20, 200, true)", count, totalBytes, ok)
+	}
+
+	// Create 12 brand-new local files -> concurrent upload across 6 workers.
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(dir, "Batch", fmt.Sprintf("new-%02d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("uploaded-%02d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err = SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{
+		Hostname:    "laptop",
+		Concurrency: 6,
+	})
+	if err != nil {
+		t.Fatalf("parallel incremental upload: %v", err)
+	}
+	if rep.Uploaded != 12 || rep.Conflicts != 0 {
+		t.Fatalf("expected 12 uploaded, got %+v", rep)
+	}
+	count, _, ok = DrivePairTotals("work")
+	if !ok || count != 32 {
+		t.Fatalf("DrivePairTotals after upload = (%d, %v), want (32, true)", count, ok)
+	}
+
+	// RemoteOnly fast-path: local file added while RemoteOnly=true is NOT scanned when Drive has 0 changes.
+	if err := os.WriteFile(filepath.Join(dir, "Batch", "unscanned.txt"), []byte("local only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{
+		Hostname:   "laptop",
+		RemoteOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("remote-only sync: %v", err)
+	}
+	if rep.Uploaded != 0 || rep.Downloaded != 0 {
+		t.Fatalf("expected 0 local scan work during idle RemoteOnly sync, got %+v", rep)
+	}
+}
+
+func TestDriveInotifyWatcher(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "Notes")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dw, err := newDriveWatcher()
+	if err != nil {
+		t.Fatalf("newDriveWatcher: %v", err)
+	}
+	defer dw.Close()
+
+	pair := Pair{ID: "home", Local: dir, Engine: "drive"}
+	dw.SyncPairs([]Pair{pair})
+
+	// Ignored temp file must not mark pair dirty.
+	tmp := filepath.Join(sub, ".cloudsync-tmp-abc")
+	if err := os.WriteFile(tmp, []byte("tmp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if dirty := dw.TakeDirty(); dirty["home"] {
+		t.Fatal("ignored temp file should not mark pair dirty")
+	}
+
+	// Real file write marks pair dirty and fires wakeCh after debounce.
+	if err := os.WriteFile(filepath.Join(sub, "hello.md"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dw.WakeCh():
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for inotify wake")
+	}
+	dirty := dw.TakeDirty()
+	if !dirty["home"] {
+		t.Fatalf("expected home dirty after real write, got %+v", dirty)
+	}
+}

@@ -116,6 +116,15 @@ func NewDriveClientForPair(cfg Config, pair Pair) (*HTTPDriveClient, error) {
 	}
 	clientID := firstNonEmpty(sec["client_id"], cfg.ClientID)
 	clientSecret := firstNonEmpty(sec["client_secret"], cfg.ClientSecret)
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		MaxConnsPerHost:     16,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
 	return &HTTPDriveClient{
 		remoteName:   pair.Remote,
 		clientID:     clientID,
@@ -123,7 +132,7 @@ func NewDriveClientForPair(cfg Config, pair Pair) (*HTTPDriveClient, error) {
 		apiBase:      driveAPIBase,
 		uploadBase:   driveUploadBase,
 		tokenURL:     oauthTokenURL,
-		httpClient:   &http.Client{Timeout: 0},
+		httpClient:   &http.Client{Timeout: 0, Transport: transport},
 		token:        tok,
 	}, nil
 }

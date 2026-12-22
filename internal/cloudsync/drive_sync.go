@@ -8,22 +8,26 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	defaultDriveMaxDeletes = 100
-	checkpointInterval     = 25
+	defaultDriveMaxDeletes  = 100
+	defaultDriveConcurrency = 6
+	checkpointInterval      = 25
 )
 
 type DriveSyncOptions struct {
-	DryRun     bool
-	MaxDeletes int
-	Hostname   string
-	Now        func() time.Time
-	OnActivity func(files []map[string]any)
-	OnEvent    func(action, relPath string)
-	CheckStop  func() bool
+	DryRun      bool
+	RemoteOnly  bool
+	Concurrency int
+	MaxDeletes  int
+	Hostname    string
+	Now         func() time.Time
+	OnActivity  func(files []map[string]any)
+	OnEvent     func(action, relPath string)
+	CheckStop   func() bool
 }
 
 type DriveSyncReport struct {
@@ -49,6 +53,12 @@ type localEntry struct {
 func SyncDrivePair(ctx context.Context, client DriveClient, pair Pair, opts DriveSyncOptions) (DriveSyncReport, error) {
 	if opts.MaxDeletes <= 0 {
 		opts.MaxDeletes = defaultDriveMaxDeletes
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = defaultDriveConcurrency
+	}
+	if opts.DryRun {
+		opts.Concurrency = 1
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -128,6 +138,7 @@ func syncDriveInitial(
 
 	mutations := 0
 	handledLocal := map[string]bool{}
+	var pendingDownloads []driveDownloadJob
 	for _, rel := range remotePaths {
 		if shouldStop(ctx, opts) {
 			break
@@ -201,17 +212,17 @@ func syncDriveInitial(
 			continue
 		}
 
-		// Missing locally -> download.
+		// Missing locally -> queue for concurrent download.
 		report.Downloaded++
 		recordAction(&report, opts, "download", rel)
 		if !opts.DryRun {
-			if err := downloadAndRecord(ctx, client, pair, state, rf, rel, opts); err != nil {
-				return report, err
-			}
-			mutations++
-			if mutations%checkpointInterval == 0 {
-				_ = SaveDriveState(pair.ID, state)
-			}
+			pendingDownloads = append(pendingDownloads, driveDownloadJob{rf: rf, rel: rel})
+		}
+	}
+
+	if len(pendingDownloads) > 0 && !opts.DryRun && !shouldStop(ctx, opts) {
+		if err := runDownloadPool(ctx, client, pair, state, pendingDownloads, &mutations, opts); err != nil {
+			return report, err
 		}
 	}
 
@@ -222,6 +233,7 @@ func syncDriveInitial(
 	}
 	sort.Strings(localPaths)
 
+	var pendingUploads []driveUploadJob
 	for _, rel := range localPaths {
 		if shouldStop(ctx, opts) {
 			break
@@ -244,13 +256,17 @@ func syncDriveInitial(
 		report.Uploaded++
 		recordAction(&report, opts, "upload", rel)
 		if !opts.DryRun {
-			if err := uploadNewLocalFile(ctx, client, pair, state, rel, loc.FullPath, opts); err != nil {
+			parentID, err := ensureRemoteDir(ctx, client, state, parentOfRel(rel), opts.Now())
+			if err != nil {
 				return report, err
 			}
-			mutations++
-			if mutations%checkpointInterval == 0 {
-				_ = SaveDriveState(pair.ID, state)
-			}
+			pendingUploads = append(pendingUploads, driveUploadJob{rel: rel, full: loc.FullPath, parentID: parentID})
+		}
+	}
+
+	if len(pendingUploads) > 0 && !opts.DryRun && !shouldStop(ctx, opts) {
+		if err := runUploadPool(ctx, client, pair, state, pendingUploads, &mutations, opts); err != nil {
+			return report, err
 		}
 	}
 
@@ -275,6 +291,27 @@ func syncDriveIncremental(
 	changes, newToken, err := client.ListChanges(ctx, state.ChangeToken)
 	if err != nil {
 		return report, fmt.Errorf("list drive changes: %w", err)
+	}
+
+	// Remote-only poll: if Drive reports zero changes (or only echoes of our own
+	// uploads/moves already recorded in state), return immediately with ZERO disk reads!
+	if opts.RemoteOnly {
+		hasRealChange := false
+		for _, ch := range changes {
+			if !isEchoChange(state, ch) {
+				hasRealChange = true
+				break
+			}
+		}
+		if !hasRealChange {
+			if !opts.DryRun && newToken != "" && newToken != state.ChangeToken {
+				state.ChangeToken = newToken
+				if err := SaveDriveState(pair.ID, state); err != nil {
+					return report, err
+				}
+			}
+			return report, nil
+		}
 	}
 
 	localByPath, localByInode, err := scanLocalTree(pair)
@@ -403,6 +440,7 @@ func syncDriveIncremental(
 	}
 
 	// 2. Remote file changes (Insync rules for remote-moved/edited/deleted/new files).
+	var pendingDownloads []driveDownloadJob
 	for _, ch := range fileChanges {
 		if shouldStop(ctx, opts) {
 			return report, ctx.Err()
@@ -576,18 +614,29 @@ func syncDriveIncremental(
 			continue
 		}
 
-		// Local clean or missing -> download remote revision cleanly!
+		// Local clean or missing -> queue remote revision download!
 		report.Downloaded++
 		recordAction(&report, opts, "download", newRel)
 		if !opts.DryRun {
-			if err := downloadAndRecord(ctx, client, pair, state, rf, newRel, opts); err != nil {
+			pendingDownloads = append(pendingDownloads, driveDownloadJob{rf: rf, rel: newRel})
+		}
+	}
+
+	if len(pendingDownloads) > 0 && !opts.DryRun && !shouldStop(ctx, opts) {
+		if err := runDownloadPool(ctx, client, pair, state, pendingDownloads, &mutations, opts); err != nil {
+			return report, err
+		}
+	}
+
+	// On RemoteOnly polls, stop after applying remote changes (inotify handles local edits).
+	if opts.RemoteOnly {
+		if !opts.DryRun && !shouldStop(ctx, opts) {
+			state.ChangeToken = newToken
+			if err := SaveDriveState(pair.ID, state); err != nil {
 				return report, err
 			}
-			mutations++
-			if mutations%checkpointInterval == 0 {
-				_ = SaveDriveState(pair.ID, state)
-			}
 		}
+		return report, nil
 	}
 
 	// 3. Local changes: renames/moves (by inode), edits, deletes, and new files.
@@ -684,6 +733,7 @@ func syncDriveIncremental(
 	}
 	sort.Strings(localPaths)
 
+	var pendingUploads []driveUploadJob
 	for _, rel := range localPaths {
 		if shouldStop(ctx, opts) {
 			break
@@ -742,13 +792,11 @@ func syncDriveIncremental(
 			report.Uploaded++
 			recordAction(&report, opts, "update", rel)
 			if !opts.DryRun {
-				if err := updateExistingLocalFile(ctx, client, pair, state, tracked, loc, opts); err != nil {
-					return report, err
-				}
-				mutations++
-				if mutations%checkpointInterval == 0 {
-					_ = SaveDriveState(pair.ID, state)
-				}
+				pendingUploads = append(pendingUploads, driveUploadJob{
+					rel:       rel,
+					full:      loc.FullPath,
+					trackedID: tracked.ID,
+				})
 			}
 			continue
 		}
@@ -760,13 +808,21 @@ func syncDriveIncremental(
 		report.Uploaded++
 		recordAction(&report, opts, "upload", rel)
 		if !opts.DryRun {
-			if err := uploadNewLocalFile(ctx, client, pair, state, rel, loc.FullPath, opts); err != nil {
+			parentID, err := ensureRemoteDir(ctx, client, state, parentOfRel(rel), opts.Now())
+			if err != nil {
 				return report, err
 			}
-			mutations++
-			if mutations%checkpointInterval == 0 {
-				_ = SaveDriveState(pair.ID, state)
-			}
+			pendingUploads = append(pendingUploads, driveUploadJob{
+				rel:      rel,
+				full:     loc.FullPath,
+				parentID: parentID,
+			})
+		}
+	}
+
+	if len(pendingUploads) > 0 && !opts.DryRun && !shouldStop(ctx, opts) {
+		if err := runUploadPool(ctx, client, pair, state, pendingUploads, &mutations, opts); err != nil {
+			return report, err
 		}
 	}
 
@@ -777,6 +833,27 @@ func syncDriveIncremental(
 		}
 	}
 	return report, nil
+}
+
+func isEchoChange(state *DriveState, ch DriveChange) bool {
+	if ch.Removed || ch.File == nil || ch.File.Trashed {
+		_, existed := state.Items[ch.FileID]
+		return !existed
+	}
+	existing := state.Items[ch.FileID]
+	if existing == nil {
+		return false
+	}
+	rf := ch.File
+	if existing.IsDir != rf.IsDir() || existing.Name != rf.Name || existing.ParentID != firstParent(rf.Parents) {
+		return false
+	}
+	if rf.IsDir() {
+		return true
+	}
+	sameVer := existing.RemoteVersion != 0 && rf.Version == existing.RemoteVersion
+	sameMD5 := existing.RemoteMD5 != "" && strings.EqualFold(rf.MD5Checksum, existing.RemoteMD5)
+	return sameVer || sameMD5
 }
 
 func resolveRemoteTree(rootID string, files []DriveFile, pair Pair) (map[string]DriveFile, map[string]DriveFile) {
@@ -946,6 +1023,321 @@ func isLocalDirty(loc localEntry, item *DriveItem) (bool, error) {
 	return !strings.EqualFold(md5sum, item.RemoteMD5), nil
 }
 
+type driveDownloadJob struct {
+	rf  DriveFile
+	rel string
+}
+
+type driveUploadJob struct {
+	rel       string
+	full      string
+	parentID  string
+	trackedID string // non-empty when updating an existing Drive file
+}
+
+type transferTracker struct {
+	mu        sync.Mutex
+	active    map[string]map[string]any
+	cb        func([]map[string]any)
+	lastEmit  time.Time
+	minPeriod time.Duration
+}
+
+func newTransferTracker(cb func([]map[string]any)) *transferTracker {
+	return &transferTracker{
+		active:    map[string]map[string]any{},
+		cb:        cb,
+		minPeriod: 150 * time.Millisecond,
+	}
+}
+
+func (t *transferTracker) reporter(pair Pair, rel, full, direction string) ProgressFunc {
+	if t == nil || t.cb == nil {
+		return nil
+	}
+	dirCode := "up"
+	if direction == "downloading" {
+		dirCode = "down"
+	}
+	return func(done, total int64) {
+		pct := 0
+		if total > 0 {
+			pct = int((done * 100) / total)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		t.mu.Lock()
+		t.active[rel] = map[string]any{
+			"name":      filepath.Base(rel),
+			"path":      full,
+			"rel":       rel,
+			"pair":      pair.ID,
+			"provider":  firstNonEmpty(pair.Provider, "Google Drive"),
+			"account":   firstNonEmpty(pair.Name, pair.ID),
+			"action":    "syncing",
+			"direction": dirCode,
+			"detail":    fmt.Sprintf("%s %d%%", direction, pct),
+			"percent":   pct,
+			"done":      done,
+			"total":     total,
+		}
+		now := time.Now()
+		shouldEmit := now.Sub(t.lastEmit) >= t.minPeriod || done == 0 || (total > 0 && done >= total)
+		var snap []map[string]any
+		if shouldEmit {
+			t.lastEmit = now
+			snap = t.snapshotLocked()
+		}
+		t.mu.Unlock()
+		if shouldEmit {
+			t.cb(snap)
+		}
+	}
+}
+
+func (t *transferTracker) finish(rel string) {
+	if t == nil || t.cb == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.active, rel)
+	snap := t.snapshotLocked()
+	t.lastEmit = time.Now()
+	t.mu.Unlock()
+	t.cb(snap)
+}
+
+func (t *transferTracker) snapshotLocked() []map[string]any {
+	if len(t.active) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(t.active))
+	for k := range t.active {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, t.active[k])
+	}
+	return out
+}
+
+func downloadToLocal(
+	ctx context.Context,
+	client DriveClient,
+	pair Pair,
+	rf DriveFile,
+	rel string,
+	now func() time.Time,
+	onProgress ProgressFunc,
+) (*DriveItem, error) {
+	full := localPathForRel(pair, rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return nil, err
+	}
+	tmp := filepath.Join(filepath.Dir(full), ".cloudsync-tmp-"+rf.ID)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	dlErr := client.DownloadFile(ctx, rf.ID, f, onProgress)
+	closeErr := f.Close()
+	if dlErr != nil {
+		_ = os.Remove(tmp)
+		return nil, dlErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return nil, closeErr
+	}
+	if rf.MD5Checksum != "" {
+		got, err := fileMD5(tmp)
+		if err != nil || !strings.EqualFold(got, rf.MD5Checksum) {
+			_ = os.Remove(tmp)
+			return nil, fmt.Errorf("download md5 mismatch for %s", rel)
+		}
+	}
+	if mt := rf.ModTime(); !mt.IsZero() {
+		_ = os.Chtimes(tmp, mt, mt)
+	}
+	if err := os.Rename(tmp, full); err != nil {
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return nil, err
+	}
+	return driveItemFromRemote(rf, rel, info.Size(), info.ModTime().UnixNano(), fileInode(info), now()), nil
+}
+
+func runDownloadPool(
+	ctx context.Context,
+	client DriveClient,
+	pair Pair,
+	state *DriveState,
+	jobs []driveDownloadJob,
+	mutations *int,
+	opts DriveSyncOptions,
+) error {
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = defaultDriveConcurrency
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	poolCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	tracker := newTransferTracker(opts.OnActivity)
+	jobCh := make(chan driveDownloadJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var (
+		wg       sync.WaitGroup
+		stateMu  sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				if shouldStop(poolCtx, opts) {
+					return
+				}
+				full := localPathForRel(pair, job.rel)
+				item, err := downloadToLocal(poolCtx, client, pair, job.rf, job.rel, opts.Now, tracker.reporter(pair, job.rel, full, "downloading"))
+				tracker.finish(job.rel)
+				if err != nil {
+					stateMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					stateMu.Unlock()
+					return
+				}
+				stateMu.Lock()
+				state.Items[item.ID] = item
+				*mutations++
+				if *mutations%checkpointInterval == 0 {
+					_ = SaveDriveState(pair.ID, state)
+				}
+				stateMu.Unlock()
+				appendRecent(filepath.Base(job.rel), firstNonEmpty(pair.Provider, "Google Drive"))
+			}
+		}()
+	}
+	wg.Wait()
+	if opts.OnActivity != nil {
+		opts.OnActivity(nil)
+	}
+	return firstErr
+}
+
+func runUploadPool(
+	ctx context.Context,
+	client DriveClient,
+	pair Pair,
+	state *DriveState,
+	jobs []driveUploadJob,
+	mutations *int,
+	opts DriveSyncOptions,
+) error {
+	workers := opts.Concurrency
+	if workers <= 0 {
+		workers = defaultDriveConcurrency
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	poolCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	tracker := newTransferTracker(opts.OnActivity)
+	jobCh := make(chan driveUploadJob, len(jobs))
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var (
+		wg       sync.WaitGroup
+		stateMu  sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				if shouldStop(poolCtx, opts) {
+					return
+				}
+				info, err := os.Stat(job.full)
+				if err != nil {
+					stateMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					stateMu.Unlock()
+					return
+				}
+				f, err := os.Open(job.full)
+				if err != nil {
+					stateMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					stateMu.Unlock()
+					return
+				}
+				onProgress := tracker.reporter(pair, job.rel, job.full, "uploading")
+				var rf DriveFile
+				if job.trackedID != "" {
+					rf, err = client.UpdateFileContent(poolCtx, job.trackedID, f, info.Size(), info.ModTime(), onProgress)
+				} else {
+					rf, err = client.UploadNewFile(poolCtx, filepath.Base(job.rel), job.parentID, f, info.Size(), info.ModTime(), onProgress)
+				}
+				_ = f.Close()
+				tracker.finish(job.rel)
+				if err != nil {
+					stateMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					stateMu.Unlock()
+					return
+				}
+				item := driveItemFromRemote(rf, job.rel, info.Size(), info.ModTime().UnixNano(), fileInode(info), opts.Now())
+				stateMu.Lock()
+				state.Items[item.ID] = item
+				*mutations++
+				if *mutations%checkpointInterval == 0 {
+					_ = SaveDriveState(pair.ID, state)
+				}
+				stateMu.Unlock()
+				appendRecent(filepath.Base(job.rel), firstNonEmpty(pair.Provider, "Google Drive"))
+			}
+		}()
+	}
+	wg.Wait()
+	if opts.OnActivity != nil {
+		opts.OnActivity(nil)
+	}
+	return firstErr
+}
+
 func downloadAndRecord(
 	ctx context.Context,
 	client DriveClient,
@@ -956,44 +1348,11 @@ func downloadAndRecord(
 	opts DriveSyncOptions,
 ) error {
 	full := localPathForRel(pair, rel)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return err
-	}
-	tmp := filepath.Join(filepath.Dir(full), ".cloudsync-tmp-"+rf.ID)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	item, err := downloadToLocal(ctx, client, pair, rf, rel, opts.Now, makeProgressReporter(pair, rel, full, "downloading", opts.OnActivity))
 	if err != nil {
 		return err
 	}
-	onProgress := makeProgressReporter(pair, rel, full, "downloading", opts.OnActivity)
-	dlErr := client.DownloadFile(ctx, rf.ID, f, onProgress)
-	closeErr := f.Close()
-	if dlErr != nil {
-		_ = os.Remove(tmp)
-		return dlErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmp)
-		return closeErr
-	}
-	if rf.MD5Checksum != "" {
-		got, err := fileMD5(tmp)
-		if err != nil || !strings.EqualFold(got, rf.MD5Checksum) {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("download md5 mismatch for %s", rel)
-		}
-	}
-	if mt := rf.ModTime(); !mt.IsZero() {
-		_ = os.Chtimes(tmp, mt, mt)
-	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	info, err := os.Stat(full)
-	if err != nil {
-		return err
-	}
-	state.Items[rf.ID] = driveItemFromRemote(rf, rel, info.Size(), info.ModTime().UnixNano(), fileInode(info), opts.Now())
+	state.Items[item.ID] = item
 	appendRecent(filepath.Base(rel), firstNonEmpty(pair.Provider, "Google Drive"))
 	if opts.OnActivity != nil {
 		opts.OnActivity(nil)

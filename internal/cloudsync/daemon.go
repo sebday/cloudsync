@@ -23,7 +23,34 @@ var (
 	currentCancel context.CancelFunc
 	currentPair   string
 	currentDone   chan struct{}
+	recentMu      sync.Mutex
+	clientCacheMu sync.Mutex
+	clientCache   = map[string]cachedDriveClient{}
 )
+
+type cachedDriveClient struct {
+	key    string
+	client *HTTPDriveClient
+}
+
+func cachedDriveClientForPair(cfg Config, pair Pair) (*HTTPDriveClient, error) {
+	key := pair.Remote + "|" + cfg.ClientID + "|" + cfg.ClientSecret
+	clientCacheMu.Lock()
+	if entry, ok := clientCache[pair.ID]; ok && entry.key == key && entry.client != nil {
+		clientCacheMu.Unlock()
+		return entry.client, nil
+	}
+	clientCacheMu.Unlock()
+
+	client, err := NewDriveClientForPair(cfg, pair)
+	if err != nil {
+		return nil, err
+	}
+	clientCacheMu.Lock()
+	clientCache[pair.ID] = cachedDriveClient{key: key, client: client}
+	clientCacheMu.Unlock()
+	return client, nil
+}
 
 func logLine(message string) {
 	_ = EnsureDir(StateDir())
@@ -72,6 +99,8 @@ func RecentNameFromLog(line string) string {
 }
 
 func appendRecent(name, provider string) {
+	recentMu.Lock()
+	defer recentMu.Unlock()
 	var recent []map[string]any
 	_ = ReadJSON(RecentFile(), &recent)
 	row := map[string]any{"name": name, "provider": provider, "at": Now()}
@@ -86,6 +115,13 @@ func updateTotals(cfg Config) {
 	files := 0
 	var nbytes int64
 	for _, pair := range cfg.Pairs {
+		if pair.Engine == "drive" {
+			if count, size, ok := DrivePairTotals(pair.ID); ok {
+				files += count
+				nbytes += size
+				continue
+			}
+		}
 		count, size := WalkPairTotals(pair)
 		files += count
 		nbytes += size
@@ -157,21 +193,21 @@ func StopCurrent() {
 	}
 }
 
-func runPair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
+func runPair(cfg Config, pair Pair, filesOut *[]map[string]any, remoteOnly bool, watcher *driveWatcher) (string, bool) {
 	if pair.Engine == "drive" {
-		return runDrivePair(cfg, pair, filesOut)
+		return runDrivePair(cfg, pair, filesOut, remoteOnly, watcher)
 	}
 	if len(pairFilterNames(pair)) > 0 {
 		if err := WritePairFilters(pair); err != nil {
-			return err.Error()
+			return err.Error(), false
 		}
 	}
 	for _, side := range SyncSides(pair) {
 		if err := runSide(side, false, sideNeedsResync(side, false), filesOut); err != "" {
-			return err
+			return err, false
 		}
 		if Paused() || PairPaused(pair.ID) {
-			return ""
+			return "", false
 		}
 	}
 	if _, err := RefreshShortcuts(pair); err != nil {
@@ -179,13 +215,13 @@ func runPair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
 	}
 	_ = ClearNeedsResync(pair.ID)
 	_ = SaveFiltersHash(pair)
-	return ""
+	return "", true
 }
 
-func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
-	client, err := NewDriveClientForPair(cfg, pair)
+func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any, remoteOnly bool, watcher *driveWatcher) (string, bool) {
+	client, err := cachedDriveClientForPair(cfg, pair)
 	if err != nil {
-		return fmt.Sprintf("%s: %v", pair.ID, err)
+		return fmt.Sprintf("%s: %v", pair.ID, err), false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -195,10 +231,16 @@ func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
 	currentDone = done
 	currentMu.Unlock()
 
+	if watcher != nil {
+		// Suppress self-generated inotify events while syncing this pair.
+		watcher.Suppress(pair.ID, time.Now().Add(24*time.Hour))
+	}
+
 	watchDone := make(chan struct{})
 	go watchPairStop(pair.ID, watchDone)
 
 	report, syncErr := SyncDrivePair(ctx, client, pair, DriveSyncOptions{
+		RemoteOnly: remoteOnly,
 		OnActivity: func(files []map[string]any) {
 			*filesOut = files
 			_ = SaveStatus(CollectStatus(true, true, append([]map[string]any{}, files...), nil))
@@ -214,6 +256,11 @@ func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
 		},
 	})
 
+	if watcher != nil {
+		// Short grace window after sync finishes so kernel-queued events from our own writes don't re-trigger.
+		watcher.Suppress(pair.ID, time.Now().Add(500*time.Millisecond))
+	}
+
 	close(watchDone)
 	cancel()
 	close(done)
@@ -225,17 +272,18 @@ func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
 	*filesOut = nil
 
 	if stopping() || Paused() || PairPaused(pair.ID) {
-		return ""
+		return "", false
 	}
 	if syncErr != nil {
-		return fmt.Sprintf("%s: %v", pair.ID, syncErr)
+		return fmt.Sprintf("%s: %v", pair.ID, syncErr), false
 	}
-	if report.Adopted+report.Downloaded+report.Uploaded+report.Moved+report.Trashed+report.Conflicts > 0 {
+	changed := report.Adopted+report.Downloaded+report.Uploaded+report.Moved+report.Trashed+report.Conflicts > 0
+	if changed {
 		logLine(fmt.Sprintf("drive[%s] done: adopted=%d down=%d up=%d moved=%d trashed=%d conflicts=%d",
 			pair.ID, report.Adopted, report.Downloaded, report.Uploaded, report.Moved, report.Trashed, report.Conflicts))
 	}
 	_ = ClearNeedsResync(pair.ID)
-	return ""
+	return "", changed
 }
 
 func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) string {
@@ -373,7 +421,19 @@ func Loop() error {
 		StopCurrent()
 	}()
 
+	watcher, watchErr := newDriveWatcher()
+	if watchErr != nil {
+		logLine(fmt.Sprintf("inotify watcher unavailable (falling back to polling): %v", watchErr))
+	} else {
+		defer watcher.Close()
+	}
+
+	const (
+		driveRemotePollInterval = 30 * time.Second
+		driveFullScanInterval   = 30 * time.Minute
+	)
 	lastTotals := time.Time{}
+	lastFullScan := map[string]time.Time{}
 	for {
 		select {
 		case <-stopCh:
@@ -392,6 +452,9 @@ func Loop() error {
 			_ = os.Remove(PIDFile())
 			return nil
 		}
+		if watcher != nil {
+			watcher.SyncPairs(cfg.Pairs)
+		}
 		errors := []string{}
 		files := []map[string]any{}
 		if Paused() {
@@ -403,7 +466,18 @@ func Loop() error {
 			_ = os.Remove(PIDFile())
 			return nil
 		}
+
+		var dirtyPairs map[string]bool
+		if watcher != nil {
+			dirtyPairs = watcher.TakeDirty()
+		}
+		anyChanged := false
+		allDrive := len(cfg.Pairs) > 0
+
 		for _, pair := range cfg.Pairs {
+			if pair.Engine != "drive" {
+				allDrive = false
+			}
 			if stopping() || Paused() {
 				break
 			}
@@ -422,27 +496,63 @@ func Loop() error {
 				errors = append(errors, pair.Local+" is not mounted")
 				continue
 			}
-			_ = SaveStatus(CollectStatus(true, true, files, errors))
-			if err := runPair(cfg, pair, &files); err != "" {
-				errors = append(errors, err)
-				logLine(err)
+
+			// If inotify is active and this Drive pair hasn't had local changes and was full-scanned
+			// recently, do a fast Drive-only changes check with zero local disk wakeups!
+			remoteOnly := false
+			if pair.Engine == "drive" && watcher != nil {
+				needsFull := dirtyPairs[pair.ID] || time.Since(lastFullScan[pair.ID]) >= driveFullScanInterval
+				remoteOnly = !needsFull
+			}
+
+			if !remoteOnly {
+				_ = SaveStatus(CollectStatus(true, true, files, errors))
+			}
+			errMsg, changed := runPair(cfg, pair, &files, remoteOnly, watcher)
+			if errMsg != "" {
+				errors = append(errors, errMsg)
+				logLine(errMsg)
+			} else if !remoteOnly && pair.Engine == "drive" {
+				lastFullScan[pair.ID] = time.Now()
+			}
+			if changed {
+				anyChanged = true
 			}
 		}
 
-		if time.Since(lastTotals) > 10*time.Minute {
+		if anyChanged || time.Since(lastTotals) > 10*time.Minute {
 			updateTotals(cfg)
 			lastTotals = time.Now()
 		}
 		_ = SaveStatus(CollectStatus(true, false, nil, errors))
-		interval := cfg.IntervalSec
-		if interval < 30 {
-			interval = 30
+
+		waitDur := time.Duration(cfg.IntervalSec) * time.Second
+		if allDrive {
+			waitDur = driveRemotePollInterval
+		} else if waitDur < 30*time.Second {
+			waitDur = 30 * time.Second
 		}
-		if !waitOrStop(time.Duration(interval) * time.Second) {
+		if !waitOrWake(waitDur, watcher) {
 			_ = SaveStatus(CollectStatus(false, false, nil, nil))
 			_ = os.Remove(PIDFile())
 			return nil
 		}
+	}
+}
+
+func waitOrWake(d time.Duration, watcher *driveWatcher) bool {
+	if watcher == nil {
+		return waitOrStop(d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-watcher.WakeCh():
+		return true
+	case <-timer.C:
+		return true
 	}
 }
 
