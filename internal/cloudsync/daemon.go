@@ -204,7 +204,10 @@ func runDrivePair(cfg Config, pair Pair, filesOut *[]map[string]any) string {
 			_ = SaveStatus(CollectStatus(true, true, append([]map[string]any{}, files...), nil))
 		},
 		OnEvent: func(action, relPath string) {
-			logLine(fmt.Sprintf("drive[%s] %s %s", pair.ID, action, relPath))
+			if action != "adopt" {
+				logLine(fmt.Sprintf("drive[%s] %s %s", pair.ID, action, relPath))
+				RecordDriveEvent(pair.ID, action, relPath, "")
+			}
 		},
 		CheckStop: func() bool {
 			return stopping() || Paused() || PairPaused(pair.ID)

@@ -396,7 +396,7 @@ func (c *HTTPDriveClient) ListAllFiles(ctx context.Context) ([]DriveFile, error)
 	pageToken := ""
 	for {
 		params := url.Values{
-			"q":        {"trashed = false and 'me' in owners"},
+			"q":        {"trashed = false"},
 			"spaces":   {"drive"},
 			"pageSize": {"1000"},
 			"fields":   {"nextPageToken,files(" + driveFileFields + ")"},

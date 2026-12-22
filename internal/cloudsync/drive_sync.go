@@ -148,11 +148,30 @@ func syncDriveInitial(
 		loc, hasLocal := localByPath[rel]
 		if hasLocal && !loc.IsDir {
 			handledLocal[rel] = true
-			md5sum, err := fileMD5(full)
-			if err != nil {
-				return report, err
+			same := false
+			if loc.Size == rf.Size {
+				// Fast-adopt existing files >= 256 KiB when exact size and mtime match within 2s,
+				// avoiding hour-long reads over terabytes of already-synced media on spinning HDDs.
+				// Smaller files (and any file whose mtime differs) are always MD5-verified.
+				const fastAdoptMinBytes = 256 << 10
+				if loc.Size >= fastAdoptMinBytes && !rf.ModTime().IsZero() {
+					diff := loc.ModTime - rf.ModTime().UnixNano()
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff <= int64(2*time.Second) {
+						same = true
+					}
+				}
+				if !same && rf.MD5Checksum != "" {
+					md5sum, err := fileMD5(full)
+					if err != nil {
+						return report, err
+					}
+					same = strings.EqualFold(md5sum, rf.MD5Checksum)
+				}
 			}
-			if loc.Size == rf.Size && rf.MD5Checksum != "" && strings.EqualFold(md5sum, rf.MD5Checksum) {
+			if same {
 				report.Adopted++
 				recordAction(&report, opts, "adopt", rel)
 				if !opts.DryRun {
@@ -1105,6 +1124,10 @@ func makeProgressReporter(pair Pair, rel, full, direction string, cb func([]map[
 	if cb == nil {
 		return nil
 	}
+	dirCode := "up"
+	if direction == "downloading" {
+		dirCode = "down"
+	}
 	return func(done, total int64) {
 		pct := 0
 		if total > 0 {
@@ -1117,9 +1140,12 @@ func makeProgressReporter(pair Pair, rel, full, direction string, cb func([]map[
 			"name":      filepath.Base(rel),
 			"path":      full,
 			"rel":       rel,
+			"pair":      pair.ID,
 			"provider":  firstNonEmpty(pair.Provider, "Google Drive"),
 			"account":   firstNonEmpty(pair.Name, pair.ID),
-			"direction": direction,
+			"action":    "syncing",
+			"direction": dirCode,
+			"detail":    fmt.Sprintf("%s %d%%", direction, pct),
 			"percent":   pct,
 			"done":      done,
 			"total":     total,

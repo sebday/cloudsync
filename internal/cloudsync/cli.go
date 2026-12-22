@@ -353,7 +353,12 @@ func runDriveCLI(cfg Config, pair Pair, dryRun bool) error {
 	report, err := SyncDrivePair(context.Background(), client, pair, DriveSyncOptions{
 		DryRun: dryRun,
 		OnEvent: func(action, rel string) {
-			fmt.Printf("  %s: %s\n", action, rel)
+			if action != "adopt" {
+				fmt.Printf("  %s: %s\n", action, rel)
+				if !dryRun {
+					RecordDriveEvent(pair.ID, action, rel, "")
+				}
+			}
 		},
 	})
 	if err != nil {
@@ -493,7 +498,7 @@ func cmdBootstrap(pairID string) (int, error) {
 		}
 		fmt.Printf("== bootstrap %s ==\n", pair.ID)
 		if pair.Engine == "drive" {
-			_ = os.Remove(DriveStateFile(pair.ID))
+			_ = ResetDriveState(pair.ID)
 			if err := runDriveCLI(cfg, pair, false); err != nil {
 				return 1, err
 			}

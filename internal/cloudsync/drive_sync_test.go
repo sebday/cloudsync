@@ -514,3 +514,66 @@ token = {"access_token":"expired","token_type":"Bearer","refresh_token":"rtok","
 		t.Fatalf("expected refreshed token written back to rclone.conf, got:\n%s", string(updatedConf))
 	}
 }
+
+func TestDriveStateSQLiteMigrationAndDelta(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("CLOUDSYNC_STATE", stateDir)
+
+	// Seed a legacy JSON file and verify LoadDriveState transparently migrates it to drive.db.
+	legacy := DriveState{
+		Version:     1,
+		RootID:      "root-123",
+		ChangeToken: "tok-1",
+		Items: map[string]*DriveItem{
+			"f1": {ID: "f1", ParentID: "root-123", Name: "a.txt", RelPath: "a.txt", RemoteVersion: 1, LocalSize: 10, LocalInode: 42},
+			"f2": {ID: "f2", ParentID: "root-123", Name: "b.txt", RelPath: "b.txt", RemoteVersion: 2, LocalSize: 20, LocalInode: 43},
+		},
+	}
+	legacyPath := filepath.Join(stateDir, "drive-state-work.json")
+	if err := WriteJSON(legacyPath, legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := LoadDriveState("work")
+	if err != nil {
+		t.Fatalf("LoadDriveState migrate: %v", err)
+	}
+	if st.RootID != "root-123" || st.ChangeToken != "tok-1" || len(st.Items) != 2 || st.Items["f1"].LocalInode != 42 {
+		t.Fatalf("unexpected migrated state: %+v", st)
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatal("expected legacy JSON file removed after SQLite migration")
+	}
+	if _, err := os.Stat(DriveDBFile()); err != nil {
+		t.Fatalf("expected drive.db created: %v", err)
+	}
+
+	// Delta save: update f1, delete f2, add f3.
+	st.ChangeToken = "tok-2"
+	st.Items["f1"].RemoteVersion = 3
+	delete(st.Items, "f2")
+	st.Items["f3"] = &DriveItem{ID: "f3", ParentID: "root-123", Name: "c.txt", RelPath: "c.txt", RemoteVersion: 1, LocalSize: 30}
+	if err := SaveDriveState("work", st); err != nil {
+		t.Fatalf("SaveDriveState delta: %v", err)
+	}
+	RecordDriveEvent("work", "upload", "c.txt", "f3")
+
+	reloaded, err := LoadDriveState("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ChangeToken != "tok-2" || len(reloaded.Items) != 2 || reloaded.Items["f1"].RemoteVersion != 3 || reloaded.Items["f3"].Name != "c.txt" || reloaded.Items["f2"] != nil {
+		t.Fatalf("unexpected reloaded state: %+v", reloaded.Items)
+	}
+
+	if err := ResetDriveState("work"); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := LoadDriveState("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.ChangeToken != "" || len(empty.Items) != 0 {
+		t.Fatalf("expected empty state after reset, got %+v", empty)
+	}
+}

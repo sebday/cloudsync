@@ -237,7 +237,7 @@ func SetFolderIncluded(pairID, folder string, included bool) error {
 	}
 	if pair.Engine == "drive" && included {
 		// Re-including a previously excluded folder requires adopting/downloading it from Drive.
-		_ = os.Remove(DriveStateFile(pair.ID))
+		_ = ResetDriveState(pair.ID)
 	}
 	if err := SaveConfig(cfg); err != nil {
 		return err
@@ -380,7 +380,7 @@ func SetRootLocation(pairID, dest string) error {
 	pair.Local = dest
 	pair.NeedsResync = true
 	if pair.Engine == "drive" {
-		_ = os.Remove(DriveStateFile(pair.ID))
+		_ = ResetDriveState(pair.ID)
 	}
 	if err := SaveConfig(cfg); err != nil {
 		return err
@@ -437,6 +437,9 @@ func SetFolderLocation(pairID, folder, dest string) error {
 	}
 	pair.NeedsResync = true
 	ClearFolderSynced(pair.ID, folder)
+	if pair.Engine == "drive" {
+		_ = ResetDriveState(pair.ID)
+	}
 	if err := SaveConfig(cfg); err != nil {
 		return err
 	}
