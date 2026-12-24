@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"crypto/md5"
@@ -447,7 +447,7 @@ func driveIgnored(rel string) bool {
 		if part == "" || part == "." || part == ".." {
 			return true
 		}
-		if part == ".insync" || strings.HasPrefix(part, ".Trash-") || strings.HasPrefix(part, ".cloudsync-tmp-") {
+		if part == ".insync" || strings.HasPrefix(part, ".Trash-") || strings.HasPrefix(part, ".evosync-tmp-") {
 			return true
 		}
 	}

@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"os"
@@ -28,8 +28,8 @@ func TestDefaultConfigHasNoAccounts(t *testing.T) {
 func TestAddAndRemovePair(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	local := filepath.Join(t.TempDir(), "Drive")
 	pair, err := AddPair("Work Drive", local)
 	if err != nil {
@@ -70,8 +70,8 @@ func TestAddAndRemovePair(t *testing.T) {
 func TestLoadConfigKeepsEmptyAccounts(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	if err := WriteJSON(ConfigFile(), Config{IntervalSec: 120, Pairs: []Pair{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +85,8 @@ func TestLoadConfigKeepsEmptyAccounts(t *testing.T) {
 }
 
 func TestBisyncArgs(t *testing.T) {
-	t.Setenv("CLOUDSYNC_CONFIG", t.TempDir())
-	t.Setenv("CLOUDSYNC_STATE", t.TempDir())
+	t.Setenv("EVOSYNC_CONFIG", t.TempDir())
+	t.Setenv("EVOSYNC_STATE", t.TempDir())
 	pair := Pair{ID: "home", Local: "/tmp/GoogleDrive", Remote: "gdrive-home"}
 	args := strings.Join(BisyncArgs(pair, true, true), " ")
 	for _, needle := range []string{
@@ -115,7 +115,7 @@ func TestBisyncArgs(t *testing.T) {
 
 func TestPairFiltersExcludeRootFolder(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	t.Setenv("EVOSYNC_CONFIG", dir)
 	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestRemoteSpec(t *testing.T) {
 
 func TestLoadConfigRejectsInvalidJSON(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	t.Setenv("EVOSYNC_CONFIG", dir)
 	if err := os.WriteFile(ConfigFile(), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -168,8 +168,8 @@ func TestLoadConfigRejectsInvalidJSON(t *testing.T) {
 func TestFiltersChangedAfterSave(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestFolderRemoteSpec(t *testing.T) {
 
 func TestRelocatedFolderExcludedFromMainFilters(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	t.Setenv("EVOSYNC_CONFIG", dir)
 	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +249,8 @@ func TestSetFolderLocationLinksWithoutMovingFiles(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	local := filepathJoin(root, "home")
 	dest := filepathJoin(root, "external", "Videos")
 	if err := os.MkdirAll(filepathJoin(local, "Videos"), 0o755); err != nil {
@@ -307,8 +307,8 @@ func TestSetFolderLocationAllowsOccupiedDestination(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	local := filepathJoin(root, "home")
 	dest := filepathJoin(root, "external", "Videos")
 	if err := os.MkdirAll(filepathJoin(local, "Videos"), 0o755); err != nil {
@@ -358,7 +358,7 @@ func TestExcludedPath(t *testing.T) {
 
 func TestSetRcloneRemoteKeys(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", dir)
+	t.Setenv("EVOSYNC_CONFIG", dir)
 	raw := "[gdrive-home]\ntype = drive\ntoken = keep\n\n[gdrive-work]\ntype = drive\n"
 	if err := os.WriteFile(RcloneConfigFile(), []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -499,8 +499,8 @@ func TestActivitySideFilesShowsReadsAndTransfers(t *testing.T) {
 func TestMarkSideNeedsResync(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	cfg := Config{Pairs: []Pair{{ID: "home", Local: "/mnt/googlehome", Remote: "gdrive-home"}}}
 	if err := SaveConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -529,8 +529,8 @@ func TestSetFolderIncludedClearsRelocatedSyncMarker(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	local := filepath.Join(root, "home")
 	dest := filepath.Join(root, "external", "Videos")
 	if err := os.MkdirAll(local, 0o755); err != nil {
@@ -566,8 +566,8 @@ func TestSetRootLocation(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
 	root := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 
 	workDir := filepath.Join(root, "GoogleWork")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {

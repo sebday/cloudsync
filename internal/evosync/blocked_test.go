@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"os"
@@ -23,8 +23,8 @@ func TestAbusivePathFromLog(t *testing.T) {
 func TestRuntimeFiltersSkipBlockedFile(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -60,8 +60,8 @@ func TestRuntimeFiltersSkipBlockedFile(t *testing.T) {
 func TestBlockedFileChangeRequiresResync(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", configDir)
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_CONFIG", configDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	if err := os.WriteFile(FiltersFile(), []byte(DefaultFilters), 0o600); err != nil {
 		t.Fatal(err)
 	}

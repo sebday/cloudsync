@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 
 func Main(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: cloudsync status|daemon|start|stop|pause|resume|add|remove|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
+		fmt.Fprintln(os.Stderr, "usage: evosync status|daemon|start|stop|pause|resume|add|remove|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
 		return 1
 	}
 	var err error
@@ -44,7 +44,7 @@ func Main(args []string) int {
 		code, err = cmdResume(pair)
 	case "add":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync add <name> [local-folder]")
+			fmt.Fprintln(os.Stderr, "usage: evosync add <name> [local-folder]")
 			return 1
 		}
 		local := ""
@@ -54,25 +54,25 @@ func Main(args []string) int {
 		code, err = cmdAdd(args[1], local)
 	case "remove":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync remove <pair>")
+			fmt.Fprintln(os.Stderr, "usage: evosync remove <pair>")
 			return 1
 		}
 		code, err = cmdRemove(args[1])
 	case "connect":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync connect <pair>")
+			fmt.Fprintln(os.Stderr, "usage: evosync connect <pair>")
 			return 1
 		}
 		code, err = cmdConnect(args[1])
 	case "set-client":
 		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync set-client <client_id> <client_secret>")
+			fmt.Fprintln(os.Stderr, "usage: evosync set-client <client_id> <client_secret>")
 			return 1
 		}
 		code, err = cmdSetClient(args[1], args[2])
 	case "set-engine":
 		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync set-engine <pair> drive|bisync")
+			fmt.Fprintln(os.Stderr, "usage: evosync set-engine <pair> drive|bisync")
 			return 1
 		}
 		code, err = cmdSetEngine(args[1], args[2])
@@ -102,7 +102,7 @@ func Main(args []string) int {
 		code, err = cmdFolders(pair)
 	case "set-folder":
 		if len(args) < 4 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync set-folder <pair> <folder> include|exclude|path [dir]")
+			fmt.Fprintln(os.Stderr, "usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
 			return 1
 		}
 		dest := ""
@@ -112,7 +112,7 @@ func Main(args []string) int {
 		code, err = cmdSetFolder(args[1], args[2], args[3], dest)
 	case "set-root":
 		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: cloudsync set-root <pair> <dir>")
+			fmt.Fprintln(os.Stderr, "usage: evosync set-root <pair> <dir>")
 			return 1
 		}
 		code, err = cmdSetRoot(args[1], args[2])
@@ -150,7 +150,7 @@ func cmdStatus() (int, error) {
 
 func cmdDaemon() (int, error) {
 	if DaemonRunning() {
-		return 1, fmt.Errorf("cloudsync daemon already running")
+		return 1, fmt.Errorf("evosync daemon already running")
 	}
 	return 0, Loop()
 }
@@ -163,9 +163,9 @@ func cmdStart() (int, error) {
 		fmt.Println("already running")
 		return 0, nil
 	}
-	unit := filepath.Join(homeDir(), ".config", "systemd", "user", "cloudsync.service")
+	unit := filepath.Join(homeDir(), ".config", "systemd", "user", "evosync.service")
 	if _, err := os.Stat(unit); err == nil {
-		_ = exec.Command("systemctl", "--user", "start", "cloudsync.service").Run()
+		_ = exec.Command("systemctl", "--user", "start", "evosync.service").Run()
 		time.Sleep(400 * time.Millisecond)
 		if DaemonRunning() {
 			fmt.Println("started")
@@ -196,7 +196,7 @@ func cmdStart() (int, error) {
 }
 
 func cmdStop() (int, error) {
-	_ = exec.Command("systemctl", "--user", "stop", "cloudsync.service").Run()
+	_ = exec.Command("systemctl", "--user", "stop", "evosync.service").Run()
 	if DaemonRunning() {
 		raw, err := os.ReadFile(PIDFile())
 		if err == nil {
@@ -269,7 +269,7 @@ func cmdAdd(name, local string) (int, error) {
 	}
 	fmt.Printf("added %s\n", pair.ID)
 	fmt.Printf("local %s\n", pair.Local)
-	fmt.Printf("connect with: cloudsync connect %s\n", pair.ID)
+	fmt.Printf("connect with: evosync connect %s\n", pair.ID)
 	return 0, nil
 }
 
@@ -326,7 +326,7 @@ func cmdSetEngine(pairID, engine string) (int, error) {
 		return 1, fmt.Errorf("engine must be drive or bisync")
 	}
 	if bisyncRunning() {
-		return 1, fmt.Errorf("stop CloudSync sync before changing engine")
+		return 1, fmt.Errorf("stop EvoSync sync before changing engine")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -372,7 +372,7 @@ func runDriveCLI(cfg Config, pair Pair, dryRun bool) error {
 
 func printBisync(pair Pair, dryRun, resync bool) (int, error) {
 	if bisyncRunning() {
-		return 1, fmt.Errorf("a CloudSync bisync is already running")
+		return 1, fmt.Errorf("a EvoSync bisync is already running")
 	}
 	if len(pairFilterNames(pair)) > 0 {
 		if err := WritePairFilters(pair); err != nil {
@@ -452,7 +452,7 @@ func selectedPairs(cfg Config, pairID string) ([]Pair, error) {
 
 func cmdDryRun(pairID string) (int, error) {
 	if DaemonRunning() || bisyncRunning() {
-		return 1, fmt.Errorf("stop CloudSync sync before a dry-run")
+		return 1, fmt.Errorf("stop EvoSync sync before a dry-run")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -489,10 +489,10 @@ func cmdDryRun(pairID string) (int, error) {
 
 func cmdBootstrap(pairID string) (int, error) {
 	if DaemonRunning() {
-		return 1, fmt.Errorf("stop the CloudSync daemon before bootstrap")
+		return 1, fmt.Errorf("stop the EvoSync daemon before bootstrap")
 	}
 	if bisyncRunning() {
-		return 1, fmt.Errorf("a CloudSync bisync is already running")
+		return 1, fmt.Errorf("a EvoSync bisync is already running")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -535,7 +535,7 @@ func cmdBootstrap(pairID string) (int, error) {
 
 func cmdSync(pairID string) (int, error) {
 	if DaemonRunning() || bisyncRunning() {
-		return 1, fmt.Errorf("stop CloudSync sync before a manual sync")
+		return 1, fmt.Errorf("stop EvoSync sync before a manual sync")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -554,7 +554,7 @@ func cmdSync(pairID string) (int, error) {
 			continue
 		}
 		if !Bootstrapped(pair.ID) {
-			fmt.Fprintf(os.Stderr, "%s: run cloudsync bootstrap before live sync\n", pair.ID)
+			fmt.Fprintf(os.Stderr, "%s: run evosync bootstrap before live sync\n", pair.ID)
 			code = 1
 			continue
 		}
@@ -580,7 +580,7 @@ func cmdSync(pairID string) (int, error) {
 
 func cmdFolders(pairID string) (int, error) {
 	if pairID == "" {
-		return 1, fmt.Errorf("usage: cloudsync folders <pair>")
+		return 1, fmt.Errorf("usage: evosync folders <pair>")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -620,13 +620,13 @@ func cmdSetFolder(pairID, folder, mode, dest string) (int, error) {
 		}
 	case "path", "move", "location":
 		if strings.TrimSpace(dest) == "" {
-			return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> path <dir|default>")
+			return 1, fmt.Errorf("usage: evosync set-folder <pair> <folder> path <dir|default>")
 		}
 		if err := SetFolderLocation(pairID, folder, dest); err != nil {
 			return 1, err
 		}
 	default:
-		return 1, fmt.Errorf("usage: cloudsync set-folder <pair> <folder> include|exclude|path [dir]")
+		return 1, fmt.Errorf("usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
 	}
 	return cmdFolders(pairID)
 }

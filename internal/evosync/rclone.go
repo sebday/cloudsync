@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"bytes"
@@ -169,7 +169,7 @@ func EnsureSideCheckFiles(side SyncSide, upload bool) error {
 	}
 	marker := filepath.Join(side.Local, "RCLONE_TEST")
 	if _, err := os.Stat(marker); os.IsNotExist(err) {
-		if err := os.WriteFile(marker, []byte("cloudsync\n"), 0o644); err != nil {
+		if err := os.WriteFile(marker, []byte("evosync\n"), 0o644); err != nil {
 			return err
 		}
 	}
@@ -180,8 +180,8 @@ func EnsureSideCheckFiles(side SyncSide, upload bool) error {
 	if !upload {
 		return nil
 	}
-	tmp := filepath.Join(side.Local, ".cloudsync-rclone-test")
-	if err := os.WriteFile(tmp, []byte("cloudsync\n"), 0o644); err != nil {
+	tmp := filepath.Join(side.Local, ".evosync-rclone-test")
+	if err := os.WriteFile(tmp, []byte("evosync\n"), 0o644); err != nil {
 		return err
 	}
 	defer os.Remove(tmp)

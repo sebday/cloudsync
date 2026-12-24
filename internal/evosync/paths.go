@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"os"
@@ -21,19 +21,19 @@ func envOr(key, fallback string) string {
 }
 
 func ConfigDir() string {
-	if override := os.Getenv("CLOUDSYNC_CONFIG"); override != "" {
+	if override := os.Getenv("EVOSYNC_CONFIG"); override != "" {
 		return override
 	}
 	base := envOr("XDG_CONFIG_HOME", filepath.Join(homeDir(), ".config"))
-	return filepath.Join(base, "cloudsync")
+	return filepath.Join(base, "evosync")
 }
 
 func StateDir() string {
-	if override := os.Getenv("CLOUDSYNC_STATE"); override != "" {
+	if override := os.Getenv("EVOSYNC_STATE"); override != "" {
 		return override
 	}
 	base := envOr("XDG_STATE_HOME", filepath.Join(homeDir(), ".local", "state"))
-	return filepath.Join(base, "cloudsync")
+	return filepath.Join(base, "evosync")
 }
 
 func ConfigFile() string       { return filepath.Join(ConfigDir(), "config.json") }
@@ -44,8 +44,8 @@ func PauseFile() string        { return filepath.Join(StateDir(), "paused") }
 func PairPauseFile(pairID string) string {
 	return filepath.Join(StateDir(), "paused-"+pairID)
 }
-func PIDFile() string         { return filepath.Join(StateDir(), "cloudsyncd.pid") }
-func LogFile() string         { return filepath.Join(StateDir(), "cloudsync.log") }
+func PIDFile() string         { return filepath.Join(StateDir(), "evosyncd.pid") }
+func LogFile() string         { return filepath.Join(StateDir(), "evosync.log") }
 func RecentFile() string      { return filepath.Join(StateDir(), "recent.json") }
 func TotalsFile() string      { return filepath.Join(StateDir(), "totals.json") }
 func BootstrapFile() string   { return filepath.Join(StateDir(), "bootstrapped.json") }
@@ -79,7 +79,7 @@ func DefaultPairs() []Pair {
 	return []Pair{}
 }
 
-const DefaultFilters = `# CloudSync rclone filters. One rule per line.
+const DefaultFilters = `# EvoSync rclone filters. One rule per line.
 # Google Docs stay in Drive; local shortcut files are left untouched.
 - .Trash-1000/**
 - .Trash-*/**

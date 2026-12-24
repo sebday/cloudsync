@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"io/fs"
@@ -67,7 +67,7 @@ func (dw *driveWatcher) Close() {
 	<-dw.doneCh
 }
 
-// Suppress pauses dirty marking for a pair while CloudSync itself is writing local files
+// Suppress pauses dirty marking for a pair while EvoSync itself is writing local files
 // (plus a short grace period afterward for kernel event delivery).
 func (dw *driveWatcher) Suppress(pairID string, until time.Time) {
 	dw.mu.Lock()

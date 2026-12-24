@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"encoding/json"
@@ -62,7 +62,7 @@ func Now() int64 {
 }
 
 func WhichRclone() string {
-	if override := os.Getenv("CLOUDSYNC_RCLONE"); override != "" {
+	if override := os.Getenv("EVOSYNC_RCLONE"); override != "" {
 		if st, err := os.Stat(override); err == nil && !st.IsDir() {
 			return override
 		}

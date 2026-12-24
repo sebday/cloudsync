@@ -1,4 +1,4 @@
-bin/cloudsync
+bin/evosync
 *.qmlc
 *.jsc
 config.json

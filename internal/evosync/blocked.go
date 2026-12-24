@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"encoding/json"
@@ -185,7 +185,7 @@ func WriteRuntimeFilters(side SyncSide) (string, error) {
 	}
 	blocked := LoadBlockedFiles(side)
 	if len(blocked) > 0 {
-		b.WriteString("# Files Google blocked as malware or spam. CloudSync skips these and syncs the rest.\n")
+		b.WriteString("# Files Google blocked as malware or spam. EvoSync skips these and syncs the rest.\n")
 		for _, path := range blocked {
 			fmt.Fprintf(&b, "- /%s\n", escapeFilter(path))
 		}

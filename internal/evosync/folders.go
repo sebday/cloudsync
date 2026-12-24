@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"crypto/sha256"
@@ -212,7 +212,7 @@ func SetFolderIncluded(pairID, folder string, included bool) error {
 		return fmt.Errorf("invalid folder")
 	}
 	if bisyncRunning() {
-		return fmt.Errorf("stop CloudSync sync before changing folder settings")
+		return fmt.Errorf("stop EvoSync sync before changing folder settings")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -359,7 +359,7 @@ func validateRootLocation(cfg Config, pair Pair, dest string) error {
 
 func SetRootLocation(pairID, dest string) error {
 	if bisyncRunning() {
-		return fmt.Errorf("stop CloudSync sync before changing an account location")
+		return fmt.Errorf("stop EvoSync sync before changing an account location")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -400,7 +400,7 @@ func SetFolderLocation(pairID, folder, dest string) error {
 		return fmt.Errorf("invalid folder")
 	}
 	if bisyncRunning() {
-		return fmt.Errorf("stop CloudSync sync before changing a folder location")
+		return fmt.Errorf("stop EvoSync sync before changing a folder location")
 	}
 	cfg, err := EnsureConfig()
 	if err != nil {
@@ -663,7 +663,7 @@ func LiveTransfers() []map[string]any {
 	if pair == nil || local == "" {
 		return nil
 	}
-	paths := []string{TransferLogFile(), "/tmp/cloudsync-bootstrap/bootstrap.log"}
+	paths := []string{TransferLogFile(), "/tmp/evosync-bootstrap/bootstrap.log"}
 	var text string
 	for _, path := range paths {
 		if freshLog(path) {

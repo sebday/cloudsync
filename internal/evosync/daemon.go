@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"bufio"
@@ -299,7 +299,7 @@ func runSide(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) str
 
 func runSideOnce(side SyncSide, dryRun, resync bool, filesOut *[]map[string]any) (string, bool) {
 	if bisyncRunning() {
-		return "a CloudSync bisync is already running", false
+		return "a EvoSync bisync is already running", false
 	}
 	if err := EnsureSideCheckFiles(side, true); err != nil {
 		return err.Error(), false
@@ -503,7 +503,7 @@ func Loop() error {
 				continue
 			}
 			if pair.Engine != "drive" && !Bootstrapped(pair.ID) {
-				errors = append(errors, pair.ID+": run cloudsync bootstrap before live sync")
+				errors = append(errors, pair.ID+": run evosync bootstrap before live sync")
 				continue
 			}
 			if PairPaused(pair.ID) {
@@ -633,5 +633,5 @@ func DaemonRunning() bool {
 		return false
 	}
 	cmdline := strings.ReplaceAll(string(rawCmd), "\x00", " ")
-	return strings.Contains(cmdline, "cloudsync") && strings.Contains(cmdline, "daemon")
+	return strings.Contains(cmdline, "evosync") && strings.Contains(cmdline, "daemon")
 }

@@ -1,4 +1,4 @@
-module github.com/sebday/cloudsync
+module github.com/sebday/evosync
 
 go 1.26.0
 

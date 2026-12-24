@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"bytes"
@@ -281,7 +281,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	fixedNow := func() time.Time { return time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC) }
 
 	// 1. Initial sync on shed: adopts notes.md, skips excluded Videos, writes Roadmap.gdoc.
-	t.Setenv("CLOUDSYNC_STATE", shedState)
+	t.Setenv("EVOSYNC_STATE", shedState)
 	repShed, err := SyncDrivePair(context.Background(), hub, shedPair, DriveSyncOptions{Hostname: "shed", Now: fixedNow})
 	if err != nil {
 		t.Fatalf("shed initial sync: %v", err)
@@ -297,7 +297,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	}
 
 	// 2. Initial sync on laptop (empty dir): downloads notes.md, skips Videos.
-	t.Setenv("CLOUDSYNC_STATE", laptopState)
+	t.Setenv("EVOSYNC_STATE", laptopState)
 	repLap, err := SyncDrivePair(context.Background(), hub, laptopPair, DriveSyncOptions{Hostname: "laptop", Now: fixedNow})
 	if err != nil {
 		t.Fatalf("laptop initial sync: %v", err)
@@ -307,7 +307,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	}
 
 	// 3. Shed edits notes.md -> uploads as version 2 of SAME file ID.
-	t.Setenv("CLOUDSYNC_STATE", shedState)
+	t.Setenv("EVOSYNC_STATE", shedState)
 	if err := os.WriteFile(filepath.Join(shedRoot, "Docs", "notes.md"), []byte("v2 edited on shed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	}
 
 	// 4. Laptop (still holding v1 untouched!) syncs -> cleanly downloads v2 with ZERO conflict!
-	t.Setenv("CLOUDSYNC_STATE", laptopState)
+	t.Setenv("EVOSYNC_STATE", laptopState)
 	repLap, err = SyncDrivePair(context.Background(), hub, laptopPair, DriveSyncOptions{Hostname: "laptop", Now: fixedNow})
 	if err != nil {
 		t.Fatalf("laptop pull sync: %v", err)
@@ -344,11 +344,11 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(laptopRoot, "Docs", "notes.md"), []byte("v3 laptop edit"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLOUDSYNC_STATE", shedState)
+	t.Setenv("EVOSYNC_STATE", shedState)
 	if _, err := SyncDrivePair(context.Background(), hub, shedPair, DriveSyncOptions{Hostname: "shed", Now: fixedNow}); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLOUDSYNC_STATE", laptopState)
+	t.Setenv("EVOSYNC_STATE", laptopState)
 	repLap, err = SyncDrivePair(context.Background(), hub, laptopPair, DriveSyncOptions{Hostname: "laptop", Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
@@ -366,7 +366,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	}
 
 	// 6. Local rename on shed preserves Drive file ID (via inode) and moves cleanly on laptop!
-	t.Setenv("CLOUDSYNC_STATE", shedState)
+	t.Setenv("EVOSYNC_STATE", shedState)
 	// First let shed sync the conflict copy laptop uploaded.
 	if _, err := SyncDrivePair(context.Background(), hub, shedPair, DriveSyncOptions{Hostname: "shed", Now: fixedNow}); err != nil {
 		t.Fatal(err)
@@ -385,7 +385,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	if meta.Name != "handbook.md" {
 		t.Fatalf("expected same file ID renamed to handbook.md, got %q", meta.Name)
 	}
-	t.Setenv("CLOUDSYNC_STATE", laptopState)
+	t.Setenv("EVOSYNC_STATE", laptopState)
 	repLap, err = SyncDrivePair(context.Background(), hub, laptopPair, DriveSyncOptions{Hostname: "laptop", Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
@@ -398,7 +398,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	}
 
 	// 7. Safe delete on shed trashes on Drive and removes clean copy on laptop.
-	t.Setenv("CLOUDSYNC_STATE", shedState)
+	t.Setenv("EVOSYNC_STATE", shedState)
 	if err := os.Remove(filepath.Join(shedRoot, "Docs", "handbook.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestDriveTwoMachineSyncInsyncSemantics(t *testing.T) {
 	if repShed.Trashed != 1 {
 		t.Fatalf("expected 1 trashed file, got %+v", repShed)
 	}
-	t.Setenv("CLOUDSYNC_STATE", laptopState)
+	t.Setenv("EVOSYNC_STATE", laptopState)
 	if _, err := SyncDrivePair(context.Background(), hub, laptopPair, DriveSyncOptions{Hostname: "laptop", Now: fixedNow}); err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestDriveDeleteVsRemoteEditKeepsNewerRemote(t *testing.T) {
 	hub := newMockDriveHub()
 	f := hub.seedFile("plan.txt", hub.rootID, []byte("v1"))
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_STATE", t.TempDir())
+	t.Setenv("EVOSYNC_STATE", t.TempDir())
 	pair := Pair{ID: "home", Local: dir, Engine: "drive"}
 
 	if _, err := SyncDrivePair(context.Background(), hub, pair, DriveSyncOptions{Hostname: "laptop"}); err != nil {
@@ -455,7 +455,7 @@ func TestDriveDeleteVsRemoteEditKeepsNewerRemote(t *testing.T) {
 
 func TestHTTPDriveClientOAuthRefreshAndResumableUpload(t *testing.T) {
 	cfgDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_CONFIG", cfgDir)
+	t.Setenv("EVOSYNC_CONFIG", cfgDir)
 	rcloneConf := filepath.Join(cfgDir, "rclone.conf")
 	initial := `[gdrive-home]
 type = drive
@@ -522,7 +522,7 @@ token = {"access_token":"expired","token_type":"Bearer","refresh_token":"rtok","
 
 func TestDriveStateSQLiteMigrationAndDelta(t *testing.T) {
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 
 	// Seed a legacy JSON file and verify LoadDriveState transparently migrates it to drive.db.
 	legacy := DriveState{
@@ -591,7 +591,7 @@ func TestDriveParallelPoolAndSQLiteTotals(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	t.Setenv("CLOUDSYNC_STATE", t.TempDir())
+	t.Setenv("EVOSYNC_STATE", t.TempDir())
 	pair := Pair{ID: "work", Name: "Work", Local: dir, Engine: "drive"}
 
 	// Concurrent initial download of 20 files across 6 workers.
@@ -664,7 +664,7 @@ func TestDriveInotifyWatcher(t *testing.T) {
 	dw.SyncPairs([]Pair{pair})
 
 	// Ignored temp file must not mark pair dirty.
-	tmp := filepath.Join(sub, ".cloudsync-tmp-abc")
+	tmp := filepath.Join(sub, ".evosync-tmp-abc")
 	if err := os.WriteFile(tmp, []byte("tmp"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +690,7 @@ func TestDriveInotifyWatcher(t *testing.T) {
 
 func TestDriveSyncSkipsGoogleBlockedFile(t *testing.T) {
 	stateDir := t.TempDir()
-	t.Setenv("CLOUDSYNC_STATE", stateDir)
+	t.Setenv("EVOSYNC_STATE", stateDir)
 	hub := newMockDriveHub()
 	hub.failDownload = map[string]error{}
 	good := hub.seedFile("keep.txt", hub.rootID, []byte("keep me"))

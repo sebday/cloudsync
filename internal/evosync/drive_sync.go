@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"context"
@@ -1146,7 +1146,7 @@ func downloadToLocal(
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return nil, err
 	}
-	tmp := filepath.Join(filepath.Dir(full), ".cloudsync-tmp-"+rf.ID)
+	tmp := filepath.Join(filepath.Dir(full), ".evosync-tmp-"+rf.ID)
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err

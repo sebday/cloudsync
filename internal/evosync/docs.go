@@ -1,4 +1,4 @@
-package cloudsync
+package evosync
 
 import (
 	"encoding/json"
