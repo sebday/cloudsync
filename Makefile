@@ -1,17 +1,25 @@
-GO ?= $(shell command -v go 2>/dev/null || echo mise exec go -- go)
+BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
 
-.PHONY: build test clean install
+.PHONY: check build test bench clean install
+
+check:
+	$(BLOOD) check
 
 build:
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o bin/evosync ./cmd/evosync
+	mkdir -p bin
+	$(BLOOD) build --release --lto thin cli.main -o bin/evosync
 
 test:
-	$(GO) test ./...
+	$(BLOOD) test
+
+bench:
+	$(BLOOD) bench
 
 install: build
-	install -Dm755 bin/evosync $(HOME)/.local/bin/evosync
+	mkdir -p $(HOME)/.local/bin
+	ln -sfn $(CURDIR)/bin/evosync $(HOME)/.local/bin/evosync
 	install -Dm644 share/evosync.service $(HOME)/.config/systemd/user/evosync.service
 	systemctl --user daemon-reload
 
 clean:
-	rm -f bin/evosync
+	rm -rf bin/evosync .build

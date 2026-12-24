@@ -1,0 +1,95 @@
+namespace state
+
+test "drive.db delta-save, totals, reset, and events ring cap" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", dir.path())
+            let st = DriveState.empty("home")
+            st.root_id = "root123"
+            st.change_token = "tok1"
+            st.items.insert("f1", DriveItem {
+                id: "f1",
+                parent_id: "root123",
+                name: "a.txt",
+                rel_path: "a.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 2,
+                head_rev_id: "r1",
+                remote_md5: "abc",
+                remote_size: 100,
+                remote_mod_ns: 1700000000000000000,
+                local_size: 100,
+                local_mod_ns: 1700000000000000000,
+                local_inode: 42u64,
+                synced_at: 1700000000,
+            })
+            st.items.insert("d1", DriveItem {
+                id: "d1",
+                parent_id: "root123",
+                name: "Docs",
+                rel_path: "Docs",
+                is_dir: true,
+                mime_type: config.DRIVE_FOLDER_MIME,
+                remote_version: 1,
+                head_rev_id: "",
+                remote_md5: "",
+                remote_size: 0,
+                remote_mod_ns: 0,
+                local_size: 0,
+                local_mod_ns: 0,
+                local_inode: 0u64,
+                synced_at: 1700000000,
+            })
+            save_drive_state(mut st)?
+            let reloaded = load_drive_state("home")?
+            assert reloaded.root_id == "root123"
+            assert reloaded.change_token == "tok1"
+            assert reloaded.items.len() == 2u64
+            match drive_pair_totals("home") {
+                .Some((files, bytes)) => {
+                    assert files == 1
+                    assert bytes == 100
+                },
+                .None => assert false,
+            }
+            // Delta update: delete f1, add f2
+            let _ = reloaded.items.remove("f1")
+            reloaded.items.insert("f2", DriveItem {
+                id: "f2",
+                parent_id: "d1",
+                name: "b.bin",
+                rel_path: "Docs/b.bin",
+                is_dir: false,
+                mime_type: "application/octet-stream",
+                remote_version: 3,
+                head_rev_id: "r2",
+                remote_md5: "def",
+                remote_size: 512,
+                remote_mod_ns: 1700000001000000000,
+                local_size: 512,
+                local_mod_ns: 1700000001000000000,
+                local_inode: 99u64,
+                synced_at: 1700000001,
+            })
+            save_drive_state(mut reloaded)?
+            let reloaded2 = load_drive_state("home")?
+            assert !reloaded2.items.contains("f1")
+            assert reloaded2.items.contains("f2")
+            match drive_pair_totals("home") {
+                .Some((files, bytes)) => {
+                    assert files == 1
+                    assert bytes == 512
+                },
+                .None => assert false,
+            }
+            record_drive_event("home", "adopt", "ignored.txt", "f0")
+            record_drive_event("home", "upload", "Docs/b.bin", "f2")
+            reset_drive_state("home")?
+            let cleared = load_drive_state("home")?
+            assert cleared.root_id == "" && cleared.items.len() == 0u64
+        }
+    }
+}

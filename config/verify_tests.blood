@@ -1,0 +1,56 @@
+namespace config
+
+test "rclone.conf token update preserves sibling sections and keys" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let conf = std.path.join(dir.path(), "rclone.conf")
+        let initial = "[gdrive-home]\ntype = drive\nclient_id = id1\ntoken = {\"access_token\":\"old\"}\n\n[gdrive-work]\ntype = drive\ntoken = {\"access_token\":\"keep\"}\n"
+        paths.write_text_atomic(conf, initial)?
+        write_rclone_token(conf, "gdrive-home", "{\"access_token\":\"new\"}")?
+        match read_rclone_section(conf, "gdrive-home") {
+            .Some(s) => {
+                assert s.client_id == "id1"
+                assert s.token_json == "{\"access_token\":\"new\"}"
+            },
+            .None => assert false,
+        }
+        match read_rclone_section(conf, "gdrive-work") {
+            .Some(s) => assert s.token_json == "{\"access_token\":\"keep\"}",
+            .None => assert false,
+        }
+    }
+}
+
+test "drive_ignored, relocated folder mapping, and abuse error matching" {
+    assert drive_ignored(".Trash-1000/foo.txt")
+    assert drive_ignored("Docs/.evosync-tmp-abc")
+    assert drive_ignored("Notes/sheet.gsheet")
+    assert drive_ignored("a/RCLONE_TEST")
+    assert !drive_ignored("Videos/clip.mp4")
+
+    let fl: Map<str, str> = Map.new()
+    fl.insert("Videos", "/mnt/external/Videos")
+    let p = Pair {
+        id: "home",
+        name: "Home",
+        email: "a@b.com",
+        provider: "Google Drive",
+        remote: "gdrive-home",
+        remote_path: "",
+        local: "/mnt/internal",
+        engine: "drive",
+        exclude: ["Archive"],
+        folder_locals: fl,
+        needs_resync: false,
+    }
+    assert excluded_path(p, "Archive/old.zip")
+    assert !excluded_path(p, "Videos/clip.mp4")
+    assert local_path_for_rel(p, "Videos/sub/clip.mp4") == "/mnt/external/Videos/sub/clip.mp4"
+    assert rel_for_local_path(p, "/mnt/external/Videos/sub/clip.mp4") == "Videos/sub/clip.mp4"
+    assert local_path_for_rel(p, "Docs/a.txt") == "/mnt/internal/Docs/a.txt"
+    assert rel_for_local_path(p, "/mnt/internal/Docs/a.txt") == "Docs/a.txt"
+    assert is_drive_abuse_error("drive API 403: cannotDownloadAbusiveFile")
+    assert is_drive_abuse_error("File identified as malware or spam")
+    assert !is_drive_abuse_error("drive API 404: not found")
+}

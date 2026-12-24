@@ -1,26 +1,24 @@
 # EvoSync
 
-Two-way Google Drive sync built on rclone. EvoSync keeps one or more local folders in sync with Drive, runs as a user service, and exposes a small CLI for status, pause, and folder settings.
+Native two-way Google Drive sync daemon and CLI written in [Blood](https://github.com/anomalyco/blood) (`0.0.21`). EvoSync keeps one or more local folders in sync with Google Drive, runs as a systemd user service, and exposes a JSON CLI for status, pause, and folder management.
 
 ![EvoSync panel](preview.png)
 
 ## Features
 
-- Two-way sync with `rclone bisync`
-- Multiple Drive accounts, each with its own local folder
-- Include or exclude top-level Drive folders
-- Point a Drive folder at another local path without moving the old copy
-- Pause sync globally or per account
-- Google Docs stay in Drive; local shortcut files are left untouched
+- **Native Google Drive v3 engine** over Blood `http.Client` (HTTP/2 + TLS 1.3), with true 128 KiB streaming downloads (on-the-fly MD5) and 8 MiB resumable chunked uploads across a 6-worker `PoolTasks` pool
+- **SQLite WAL sync state** (`bsqlite`) with delta saves, automatic WAL checkpointing, and bounded event logs — 100% compatible with existing `~/.local/state/evosync/drive.db`
+- **Instant local change detection** via native recursive Linux `inotify` (`pkg/watch`) with 1500ms debounce, self-event suppression, and zero-row-load 30s idle remote change polling
+- **Multiple Drive accounts**, per-folder include/exclude, and relocated local folders (e.g. syncing `Videos` to a second drive)
+- **Safety & formal verification**: delete cap (100), delete-vs-remote-edit race protection, true conflict preservation, Google abuse-blocked file isolation, `pkg/verify` finite-state model checking, shrinking property tests, and deterministic `SimClock` concurrency tests
+- **Rotating structured logging** (`pkg/log`, 2 MiB max / 2 backups) and clean `SIGTERM`/`SIGINT` shutdown (`std.sys.Signals`)
 
 ## Requirements
 
 - Linux with a systemd user session
-- Go 1.26 or newer
-- [rclone](https://rclone.org/) on `PATH`, or at `~/.local/bin/rclone`
+- [Blood](https://github.com/anomalyco/blood) `0.0.21`
+- [rclone](https://rclone.org/) on `PATH` (only needed for initial browser OAuth sign-in via `evosync connect`)
 - A Google account with Drive access
-
-rclone can sign in with its shared Google client. A personal OAuth client is more reliable for regular use. Create a Desktop app client in Google Cloud, enable the Drive API, then save the client ID and secret with `evosync set-client`.
 
 ## Install
 
@@ -30,11 +28,18 @@ cd evosync
 make install
 ```
 
-`make install` builds the binary, installs it to `~/.local/bin/evosync`, and installs the user service. The service file currently starts `~/Projects/evosync/bin/evosync`. Clone the repo there, or edit `~/.config/systemd/user/evosync.service` to match your checkout.
+`make install` compiles `bin/evosync` with `blood build --release --lto thin`, symlinks `~/.local/bin/evosync`, and installs the user service.
+
+## Development
+
+```bash
+make check   # blood check
+make test    # blood test (unit, property, model check, deterministic SimClock)
+make bench   # blood bench (streaming MD5 & URL encoding)
+make build   # blood build --release --lto thin
+```
 
 ## Setup
-
-The first command that needs config writes `~/.config/evosync/config.json` with no accounts. Add each Google Drive account you want to sync, then sign in. Google’s sign-in page is where you choose the account.
 
 ```bash
 evosync set-client YOUR_CLIENT_ID YOUR_CLIENT_SECRET
@@ -46,11 +51,7 @@ evosync start
 systemctl --user enable evosync
 ```
 
-`evosync add <name> [local-folder]` creates the account entry and local folder. If you omit the folder, the first account uses `~/GoogleDrive`. After sign-in, EvoSync stores the Google email for that account. Add more accounts the same way. `evosync remove <id>` drops an account from the config and leaves the local folder in place.
-
-`bootstrap` is the first two-way sync. Stop the daemon before running it. Live sync stays off for an account until that account has been bootstrapped.
-
-Config and rclone credentials live in `~/.config/evosync/`. Logs and sync state live in `~/.local/state/evosync/`.
+Config and OAuth tokens live in `~/.config/evosync/`. Logs and SQLite sync state live in `~/.local/state/evosync/`.
 
 ## Commands
 
@@ -61,28 +62,17 @@ evosync stop
 evosync add Home ~/GoogleDrive
 evosync remove home
 evosync connect home
-evosync pause
-evosync resume
-evosync pause home
-evosync resume home
-evosync sync
-evosync folders home
-evosync set-folder home Videos exclude
-evosync set-folder home Videos include
-evosync set-folder home Videos path /mnt/external/Videos
-evosync set-folder home Videos path default
-evosync open home
+evosync pause [pair]
+evosync resume [pair]
+evosync sync [pair]
+evosync dry-run [pair]
+evosync bootstrap [pair]
+evosync folders <pair>
+evosync set-folder <pair> <folder> include|exclude|path [dir|default]
+evosync set-root <pair> <dir>
+evosync set-engine <pair> drive|bisync
+evosync open [pair]
 ```
-
-`set-folder ... path` changes the local folder EvoSync syncs for that Drive folder. The previous folder is left in place. `path default` links it back under the account folder.
-
-## Notes
-
-- Drive deletes go to Google Drive trash. Local deletes are permanent.
-- If Google refuses a file as malware or spam, EvoSync skips that file and keeps syncing the rest. The skipped path is stored in the sync state, not in the account filters.
-- Changing included or excluded folders triggers a resync on the next pass for that account.
-- Stop any other two-way Drive client for the same folders before bootstrap or live sync.
-- `evosync status` prints JSON for panels and scripts.
 
 ## License
 

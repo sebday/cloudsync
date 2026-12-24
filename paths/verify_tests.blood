@@ -1,0 +1,49 @@
+namespace paths
+
+test "streaming Md5Hasher matches std.crypto.md5 across arbitrary chunk splits" {
+    verify.property(.{ name: "md5_streaming_equiv", seed: 701u64, trials: 120u64 }) { mut t =>
+        let len = t.uint_span(0u64, 512u64)
+        let data: Vec<u8> = Vec.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len {
+            data.push(t.uint_span(0u64, 255u64).to_u8())
+            i += 1u64
+        }
+        let expected = md5_hex_bytes(data)
+        let chunk = t.uint_span(1u64, 97u64)
+        let h = Md5Hasher.new()
+        let pos: u64 = 0u64
+        while pos < len {
+            let end = if pos + chunk > len { len } else { pos + chunk }
+            let slice: Vec<u8> = Vec.with_capacity(end - pos)
+            let k = pos
+            while k < end {
+                slice.push(data[k])
+                k += 1u64
+            }
+            h.update(slice)
+            pos = end
+        }
+        let got = hex_lower(h.finish())
+        got == expected
+    }
+}
+
+test "RFC 1321 MD5 known vectors" {
+    let h0 = Md5Hasher.new()
+    assert hex_lower(h0.finish()) == "d41d8cd98f00b204e9800998ecf8427e"
+    let h1 = Md5Hasher.new()
+    let abc: Vec<u8> = [97u8, 98u8, 99u8]
+    h1.update(abc)
+    assert hex_lower(h1.finish()) == "900150983cd24fb0d6963f7d28e17f72"
+}
+
+test "clean_rel, base_name, dir_name, split_ext, url_encode" {
+    assert clean_rel("/a//b/./c/") == "a/b/c"
+    assert base_name("/mnt/internal/Docs/a.pdf") == "a.pdf"
+    assert dir_name("/mnt/internal/Docs/a.pdf") == "/mnt/internal/Docs"
+    let (stem, ext) = split_ext("report.final.pdf")
+    assert stem == "report.final" && ext == ".pdf"
+    assert eq_ascii_ci("AbCd12", "abcd12")
+    assert url_encode("trashed = false") == "trashed%20%3D%20false"
+}

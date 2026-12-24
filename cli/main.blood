@@ -1,0 +1,1685 @@
+namespace cli;
+
+priv const DRIVE_REMOTE_POLL_MS: i64 = 30000;
+priv const DRIVE_FULL_SCAN_NS: i64 = 1800000000000; // 30 minutes
+priv const TOTALS_REFRESH_NS: i64 = 600000000000;   // 10 minutes
+priv const QUOTA_TTL_SEC: i64 = 60;
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { _ => false }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn make_cmd(prog: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn log_info(msg: str) needs { std.Log } {
+    std.Log.info(msg, [])
+}
+
+priv fn log_err(msg: str) needs { std.Log } {
+    std.Log.error(msg, [])
+}
+
+priv fn sleep_ms(ms: i64) needs { std.tasks.Tasks } {
+    if ms <= 0 {
+        return
+    }
+    let _ = try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn is_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind == .Dir
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn empty_status_json(err_msg: str) -> std.json.Value needs { std.sys.Clock } {
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(false))
+    root.push("error", std.json.Value.Str(err_msg.clone()))
+    root.push("status", std.json.Value.Str("Error"))
+    root.push("paused", std.json.Value.Bool(false))
+    root.push("accounts", paths.json_list([]))
+    root.push("files", paths.json_list([]))
+    root.push("errors", paths.json_list([]))
+    root.push("recent", paths.json_list([]))
+    root.push("syncedFiles", std.json.Value.from_i64(0))
+    root.push("syncedBytes", std.json.Value.from_i64(0))
+    root.push("needsSetup", std.json.Value.Bool(true))
+    root.push("daemon", std.json.Value.Bool(false))
+    root.push("generatedAt", std.json.Value.from_i64(paths.now_unix_sec()))
+    root.finish()
+}
+
+/// Refreshes cached Drive storage quota (`quota.json`) via native Drive v3 `about` API
+/// for any ready pair whose entry is missing or older than 60s.
+priv fn refresh_quotas_if_stale(cfg: config.Config) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let cache = state.load_quota()
+    let now = paths.now_unix_sec()
+    let dirty = false
+    for pair in cfg.pairs {
+        if !config.remote_ready(pair) {
+            continue
+        }
+        let fresh = match cache.get_view(pair.id) {
+            .Some(q) => (now - q.at) < QUOTA_TTL_SEC && q.total > 0,
+            .None => false,
+        }
+        if fresh {
+            continue
+        }
+        let c_opt = try {
+            Option.Some(drive.DriveClient.open(pair, cfg)?)
+        } catch {
+            _ => Option<drive.DriveClient>.None,
+        }
+        match c_opt {
+            .Some(client) => {
+                let about_opt = try {
+                    Option.Some(client.get_about()?)
+                } catch {
+                    _ => Option<drive.AboutInfo>.None,
+                }
+                drive.DriveClient.close(move client)
+                match about_opt {
+                    .Some(ab) => {
+                        if ab.total > 0 {
+                            cache.insert(pair.id.clone(), state.QuotaEntry {
+                                used: ab.used,
+                                total: ab.total,
+                                free: ab.free,
+                                at: now,
+                            })
+                            dirty = true
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if dirty {
+        state.save_quota(cache)
+    }
+}
+
+priv fn update_totals(cfg: config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let files: i64 = 0
+    let bytes: i64 = 0
+    for pair in cfg.pairs {
+        if config.effective_engine(pair) == "drive" {
+            match state.drive_pair_totals(pair.id) {
+                .Some((c, b)) => {
+                    files += c
+                    bytes += b
+                    continue
+                },
+                .None => {},
+            }
+        }
+        let (c, b) = sync.walk_pair_totals(pair)
+        files += c
+        bytes += b
+    }
+    state.save_totals(files, bytes)
+}
+
+priv fn load_or_collect_status(cfg: config.Config, daemon_alive: bool) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    if daemon_alive {
+        let raw_opt = try {
+            let txt = std.sys.Fs.read_text(paths.status_file())?
+            Option.Some(std.json.Value.parse(txt)?)
+        } catch {
+            _ => Option<std.json.Value>.None,
+        }
+        match raw_opt {
+            .Some(parsed) => {
+                // Only hit network for quota if an account is missing freeBytes (matches Go EnrichStatus).
+                let need_quota = false
+                let acc_chk = try { Option.Some(parsed.get("accounts")?) } catch { _ => Option<std.json.Value>.None }
+                match acc_chk {
+                    .Some(av) => match av {
+                        std.json.Value.List(arr) => {
+                            let ci: u64 = 0u64
+                            while ci < arr.len() {
+                                let item = arr[ci]
+                                ci += 1u64
+                                let ready = try { item.get("ready")?.as_bool() ?? false } catch { _ => false }
+                                let has_free = try { let _ = item.get("freeBytes")?; true } catch { _ => false }
+                                if ready && !has_free {
+                                    need_quota = true
+                                }
+                            }
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                if need_quota {
+                    refresh_quotas_if_stale(cfg)
+                }
+                // Enrich daemon flag, quotas, and latest excludes while keeping live active files/errors.
+                let quotas = state.load_quota()
+                let root = std.json.object()
+                for k in paths.json_obj_keys(parsed) {
+                    if k == "daemon" || k == "accounts" {
+                        continue
+                    }
+                    let v_opt = try { Option.Some(parsed.get(k)?) } catch { _ => Option<std.json.Value>.None }
+                    match v_opt {
+                        .Some(v) => root.push(k, v),
+                        .None => {},
+                    }
+                }
+                root.push("daemon", std.json.Value.Bool(true))
+                let acc_out: Vec<std.json.Value> = []
+                let acc_opt = try { Option.Some(parsed.get("accounts")?) } catch { _ => Option<std.json.Value>.None }
+                match acc_opt {
+                    .Some(av) => match av {
+                        std.json.Value.List(arr) => {
+                            let ai: u64 = 0u64
+                            while ai < arr.len() {
+                                let item = arr[ai]
+                                ai += 1u64
+                                let id = try { item.get("id")?.as_str() ?? "" } catch { _ => "" }
+                                let ao = std.json.object()
+                                for ak in paths.json_obj_keys(item) {
+                                    if ak == "exclude" || ak == "usedBytes" || ak == "totalBytes" || ak == "freeBytes" {
+                                        continue
+                                    }
+                                    let av_opt = try { Option.Some(item.get(ak)?) } catch { _ => Option<std.json.Value>.None }
+                                    match av_opt {
+                                        .Some(v) => ao.push(ak, v),
+                                        .None => {},
+                                    }
+                                }
+                                let ex_arr: Vec<std.json.Value> = []
+                                match config.pair_by_id(cfg, id) {
+                                    .Some(p) => {
+                                        for ex in p.exclude {
+                                            ex_arr.push(std.json.Value.Str(ex.clone()))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                ao.push("exclude", paths.json_list(ex_arr))
+                                let ready = try { item.get("ready")?.as_bool() ?? false } catch { _ => false }
+                                match quotas.get_view(id) {
+                                    .Some(q) => {
+                                        if ready && q.total > 0 {
+                                            ao.push("freeBytes", std.json.Value.from_i64(q.free))
+                                            ao.push("totalBytes", std.json.Value.from_i64(q.total))
+                                            ao.push("usedBytes", std.json.Value.from_i64(q.used))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                acc_out.push(ao.finish())
+                            }
+                        },
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                root.push("accounts", paths.json_list(acc_out))
+                return root.finish()
+            },
+            .None => {},
+        }
+    }
+    refresh_quotas_if_stale(cfg)
+    state.collect_status(cfg, false, [], [], daemon_alive)
+}
+
+// ---- Subcommand implementations ----
+
+priv fn cmd_status() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_out(empty_status_json("failed to load config").encode())
+            return 0u8
+        },
+    }
+    let alive = paths.daemon_running()
+    let payload = load_or_collect_status(cfg, alive)
+    print_out(payload.encode())
+    0u8
+}
+
+priv fn cmd_start() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to ensure config")
+            return 1u8
+        },
+    }
+    if paths.daemon_running() {
+        print_out("already running")
+        return 0u8
+    }
+    let unit = paths.systemd_unit_file()
+    if path_exists(unit) {
+        let cmd = make_cmd("systemctl", ["--user", "start", "evosync.service"])
+        let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+        sleep_ms(400)
+        if paths.daemon_running() {
+            print_out("started")
+            return 0u8
+        }
+    }
+    let _ = try { paths.ensure_private_dir(paths.state_dir())?; true } catch { _ => false }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        _ => "evosync",
+    }
+    let out_log = paths.daemon_out_file()
+    let sh = make_cmd("sh", ["-c", "nohup \"$1\" daemon >> \"$2\" 2>&1 < /dev/null &", "_", exe, out_log])
+    let ok = try {
+        match std.sys.Process.run_status(sh)?.status {
+            .Code(0) => true,
+            _ => false,
+        }
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        print_err("failed to start evosync daemon")
+        return 1u8
+    }
+    sleep_ms(200)
+    print_out("started")
+    0u8
+}
+
+priv fn cmd_stop() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = make_cmd("systemctl", ["--user", "stop", "evosync.service"])
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+    if paths.daemon_running() {
+        let pid = paths.daemon_pid()
+        if pid > 0 {
+            let _ = paths.send_term(pid)
+        }
+    }
+    print_out("stopped")
+    0u8
+}
+
+priv fn cmd_pause(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    if pair_id.len() == 0u64 {
+        let ok = try { state.set_paused(true)?; true } catch { _ => false }
+        if !ok {
+            print_err("failed to pause")
+            return 1u8
+        }
+    } else {
+        match config.pair_by_id(cfg, pair_id) {
+            .None => {
+                print_err("unknown pair: ${pair_id}")
+                return 1u8
+            },
+            .Some(_) => {},
+        }
+        let ok = try { state.set_pair_paused(pair_id, true)?; true } catch { _ => false }
+        if !ok {
+            print_err("failed to pause ${pair_id}")
+            return 1u8
+        }
+    }
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("paused")
+    0u8
+}
+
+priv fn cmd_resume(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    if pair_id.len() > 0u64 {
+        match config.pair_by_id(cfg, pair_id) {
+            .None => {
+                print_err("unknown pair: ${pair_id}")
+                return 1u8
+            },
+            .Some(_) => {},
+        }
+        let ok = try { state.set_pair_paused(pair_id, false)?; true } catch { _ => false }
+        if !ok {
+            print_err("failed to resume ${pair_id}")
+            return 1u8
+        }
+        if state.is_paused() {
+            let _ = try { state.set_paused(false)?; true } catch { _ => false }
+        }
+    } else {
+        let ok = try { state.set_paused(false)?; true } catch { _ => false }
+        if !ok {
+            print_err("failed to resume")
+            return 1u8
+        }
+    }
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("resumed")
+    0u8
+}
+
+priv fn cmd_add(name: str, local_arg: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        print_err("account name is required")
+        return 1u8
+    }
+    let base = config.slug_id(trimmed)
+    let id = config.unique_pair_id(cfg, base)
+    let local_dir = if local_arg.trim().len() > 0u64 {
+        paths.expand_home(local_arg.trim())
+    } else if cfg.pairs.len() == 0u64 {
+        std.path.join(paths.home_dir(), "GoogleDrive")
+    } else {
+        std.path.join(paths.home_dir(), "GoogleDrive-${id}")
+    }
+    for other in cfg.pairs {
+        if config.paths_overlap(other.local, local_dir) {
+            print_err("${local_dir} overlaps ${other.local}")
+            return 1u8
+        }
+        for fk in other.folder_locals.keys_view() {
+            match other.folder_locals.get_view(fk) {
+                .Some(fl) => {
+                    if config.paths_overlap(fl.to_owned(), local_dir) {
+                        print_err("${local_dir} overlaps ${fl}")
+                        return 1u8
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let mk_ok = try { std.sys.Fs.make_dir_all(local_dir.clone())?; true } catch { _ => false }
+    if !mk_ok {
+        print_err("could not create ${local_dir}")
+        return 1u8
+    }
+    let pair = config.Pair {
+        id: id.clone(),
+        name: trimmed.clone(),
+        email: "",
+        provider: "Google Drive",
+        engine: "drive",
+        local: local_dir.clone(),
+        remote: "gdrive-${id}",
+        remote_path: "",
+        exclude: [],
+        folder_locals: Map.new(),
+        needs_resync: false,
+    }
+    cfg.pairs.push(pair)
+    let sv_ok = try { config.save_config(cfg)?; true } catch { _ => false }
+    if !sv_ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    print_out("added ${id}")
+    print_out("local ${local_dir}")
+    print_out("connect with: evosync connect ${id}")
+    0u8
+}
+
+priv fn cmd_remove(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let idx = config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let next_pairs: Vec<config.Pair> = []
+    for p in cfg.pairs {
+        if p.id != pair_id {
+            next_pairs.push(p.clone())
+        }
+    }
+    cfg.pairs = next_pairs
+    let _ = try { state.reset_drive_state(pair_id)?; true } catch { _ => false }
+    let _ = try { state.set_pair_paused(pair_id, false)?; true } catch { _ => false }
+    let sv_ok = try { config.save_config(cfg)?; true } catch { _ => false }
+    if !sv_ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("removed")
+    0u8
+}
+
+priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let idx = config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let pair = cfg.pairs[idx.to_u64()].clone()
+    let rclone = paths.which_rclone()
+    if rclone.len() == 0u64 {
+        print_err("rclone not found (needed for browser OAuth sign-in)")
+        return 1u8
+    }
+    let _ = try { paths.ensure_private_dir(paths.config_dir())?; true } catch { _ => false }
+    let label = if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() }
+    print_out("Sign in to Google Drive for ${label}...")
+    let args: Vec<str> = [
+        "--config", paths.rclone_config_file(),
+        "config", "create", pair.remote.clone(), "drive",
+        "scope", "drive",
+    ]
+    if cfg.client_id.len() > 0u64 {
+        args.push("client_id")
+        args.push(cfg.client_id.clone())
+    }
+    if cfg.client_secret.len() > 0u64 {
+        args.push("client_secret")
+        args.push(cfg.client_secret.clone())
+    }
+    let cmd = make_cmd(rclone, args)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let rc = try {
+        match std.sys.Process.run_status(cmd)?.status {
+            .Code(c) => c,
+            _ => 1,
+        }
+    } catch {
+        _ => 1,
+    }
+    if rc != 0 {
+        print_err("rclone sign-in failed (exit ${rc})")
+        return 1u8
+    }
+    // Read Google account email via native Drive v3 about API!
+    let c_opt = try {
+        Option.Some(drive.DriveClient.open(pair, cfg)?)
+    } catch {
+        _ => Option<drive.DriveClient>.None,
+    }
+    match c_opt {
+        .Some(client) => {
+            let ab_opt = try { Option.Some(client.get_about()?) } catch { _ => Option<drive.AboutInfo>.None }
+            drive.DriveClient.close(move client)
+            match ab_opt {
+                .Some(ab) => {
+                    if ab.email.len() > 0u64 {
+                        cfg.pairs[idx.to_u64()].email = ab.email
+                        let _ = try { config.save_config(cfg)?; true } catch { _ => false }
+                    }
+                },
+                .None => {
+                    print_err("connected, but the Google account email could not be read")
+                },
+            }
+        },
+        .None => {
+            print_err("connected, but the Google account email could not be read")
+        },
+    }
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("connected")
+    0u8
+}
+
+priv fn cmd_set_client(client_id: str, client_secret: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    cfg.client_id = client_id.clone()
+    cfg.client_secret = client_secret.clone()
+    let ok = try { config.save_config(cfg)?; true } catch { _ => false }
+    if !ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    print_out("saved Google client credentials")
+    0u8
+}
+
+priv fn cmd_set_engine(pair_id: str, raw_engine: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let eng = ascii_lower(raw_engine.trim())
+    if eng != "drive" && eng != "bisync" {
+        print_err("engine must be drive or bisync")
+        return 1u8
+    }
+    if paths.bisync_running() {
+        print_err("stop EvoSync sync before changing engine")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let idx = config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    cfg.pairs[idx.to_u64()].engine = eng.clone()
+    let ok = try { config.save_config(cfg)?; true } catch { _ => false }
+    if !ok {
+        print_err("failed to save config")
+        return 1u8
+    }
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("${pair_id}: engine set to ${eng}")
+    0u8
+}
+
+priv fn list_root_folders(cfg: config.Config, pair: config.Pair) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { sync.SyncError } {
+    let has_local: Map<str, bool> = Map.new()
+    let has_remote: Map<str, bool> = Map.new()
+    let all_names: Map<str, bool> = Map.new()
+
+    // Local root folders
+    let entries_opt = try {
+        Option.Some(std.sys.Fs.list(pair.local)?)
+    } catch {
+        _ => Option<Vec<std.sys.DirEntry>>.None,
+    }
+    match entries_opt {
+        .Some(entries) => {
+            for ent in entries {
+                if ent.name.len() == 0u64 || ent.name.starts_with(".") {
+                    continue
+                }
+                let full = std.path.join(pair.local, ent.name)
+                if is_dir_exists(full) {
+                    has_local.insert(ent.name.clone(), true)
+                    all_names.insert(ent.name.clone(), true)
+                }
+            }
+        },
+        .None => {},
+    }
+    // Relocated folders
+    for fk in pair.folder_locals.keys_view() {
+        if config.is_relocated_folder(pair, fk) {
+            let dest = config.folder_local(pair, fk)
+            if is_dir_exists(dest) {
+                has_local.insert(fk.clone(), true)
+                all_names.insert(fk.clone(), true)
+            }
+        }
+    }
+    // Remote root folders via native Drive v3 API
+    if config.remote_ready(pair) {
+        let client = try {
+            drive.DriveClient.open(pair, cfg)?
+        } catch {
+            e => fail sync.SyncError.msg(e.message),
+        }
+        defer drive.DriveClient.close(move client)
+        let root_id = try {
+            client.get_root_id()?
+        } catch {
+            e => fail sync.SyncError.msg("get_root_id: ${e.message}"),
+        }
+        let rnames = try {
+            client.list_root_folders(root_id)?
+        } catch {
+            e => fail sync.SyncError.msg("list_root_folders: ${e.message}"),
+        }
+        for rn in rnames {
+            let clean = rn.trim()
+            if clean.len() == 0u64 || clean.starts_with(".") {
+                continue
+            }
+            has_remote.insert(clean.clone(), true)
+            all_names.insert(clean.clone(), true)
+        }
+    }
+    let sorted: Vec<str> = []
+    for k in all_names.keys_view() {
+        sorted.push(k.clone())
+    }
+    sorted.sort()
+    let out: Vec<std.json.Value> = []
+    for name in sorted {
+        let fo = std.json.object()
+        fo.push("included", std.json.Value.Bool(!config.is_excluded_folder(pair, name)))
+        fo.push("local", std.json.Value.Bool(has_local.contains(name)))
+        fo.push("moved", std.json.Value.Bool(config.is_relocated_folder(pair, name)))
+        fo.push("name", std.json.Value.Str(name.clone()))
+        fo.push("path", std.json.Value.Str(config.folder_local(pair, name)))
+        fo.push("remote", std.json.Value.Bool(has_remote.contains(name)))
+        out.push(fo.finish())
+    }
+    out
+}
+
+priv fn cmd_folders(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if pair_id.len() == 0u64 {
+        print_err("usage: evosync folders <pair>")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let pair = match config.pair_by_id(cfg, pair_id) {
+        .Some(p) => p,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let folders = try {
+        list_root_folders(cfg, pair)?
+    } catch {
+        e => {
+            print_err(e.message)
+            return 1u8
+        },
+    }
+    let root = std.json.object()
+    root.push("ok", std.json.Value.Bool(true))
+    root.push("pair", std.json.Value.Str(pair.id.clone()))
+    root.push("local", std.json.Value.Str(pair.local.clone()))
+    root.push("folders", paths.json_list(folders))
+    print_out(root.finish().encode())
+    0u8
+}
+
+priv fn clean_abs_path(raw: str) -> Option<str> needs { std.sys.Env } {
+    let expanded = paths.expand_home(raw.trim())
+    if expanded.len() == 0u64 || !expanded.starts_with("/") {
+        return .None
+    }
+    let rel = paths.clean_rel(expanded)
+    if rel.len() == 0u64 {
+        return .None
+    }
+    .Some("/${rel}")
+}
+
+priv fn cmd_set_folder(pair_id: str, folder_raw: str, mode_raw: str, dest_raw: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let folder = folder_raw.trim()
+    if !config.valid_folder_name(folder) {
+        print_err("invalid folder")
+        return 1u8
+    }
+    if paths.bisync_running() {
+        print_err("stop EvoSync sync before changing folder settings")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let idx = config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let mode = ascii_lower(mode_raw.trim())
+    if mode == "include" || mode == "included" || mode == "on" || mode == "exclude" || mode == "excluded" || mode == "off" {
+        let included = mode == "include" || mode == "included" || mode == "on"
+        let pair = cfg.pairs[idx.to_u64()].clone()
+        let next_ex: Vec<str> = []
+        for ex in pair.exclude {
+            if ex != folder {
+                next_ex.push(ex.clone())
+            }
+        }
+        if !included {
+            next_ex.push(folder.clone())
+        }
+        let cleaned = config.clean_exclude(next_ex)
+        if cleaned != pair.exclude {
+            cfg.pairs[idx.to_u64()].exclude = cleaned
+            cfg.pairs[idx.to_u64()].needs_resync = true
+            if config.effective_engine(pair) == "drive" && included {
+                let _ = try { state.reset_drive_state(pair.id)?; true } catch { _ => false }
+            }
+            let ok = try { config.save_config(cfg)?; true } catch { _ => false }
+            if !ok {
+                print_err("failed to save config")
+                return 1u8
+            }
+            if config.pair_filter_names(cfg.pairs[idx.to_u64()]).len() > 0u64 {
+                let _ = try { config.write_pair_filters(cfg.pairs[idx.to_u64()])?; true } catch { _ => false }
+            }
+        }
+        return cmd_folders(pair_id)
+    }
+    if mode == "path" || mode == "move" || mode == "location" {
+        let pair = cfg.pairs[idx.to_u64()].clone()
+        let dtrim = dest_raw.trim()
+        if dtrim.len() == 0u64 {
+            print_err("usage: evosync set-folder <pair> <folder> path <dir|default>")
+            return 1u8
+        }
+        let default_dest = config.default_folder_local(pair, folder)
+        let dest = if paths.eq_ascii_ci(dtrim, "default") {
+            default_dest.clone()
+        } else {
+            match clean_abs_path(dtrim) {
+                .Some(c) => c,
+                .None => {
+                    print_err("folder path must be absolute")
+                    return 1u8
+                },
+            }
+        }
+        if dest != config.folder_local(pair, folder) {
+            if dest != default_dest {
+                if config.paths_overlap(pair.local, dest) {
+                    print_err("${folder} must stay outside ${pair.local}")
+                    return 1u8
+                }
+                for other in cfg.pairs {
+                    if config.paths_overlap(other.local, dest) {
+                        print_err("${dest} overlaps ${other.local}")
+                        return 1u8
+                    }
+                }
+                for fk in pair.folder_locals.keys_view() {
+                    if fk == folder {
+                        continue
+                    }
+                    match pair.folder_locals.get_view(fk) {
+                        .Some(fl) => {
+                            if config.paths_overlap(fl.to_owned(), dest) {
+                                print_err("${dest} overlaps ${fl}")
+                                return 1u8
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if !is_dir_exists(dest) {
+                    let parent = paths.dir_name(dest)
+                    if !is_dir_exists(parent) {
+                        print_err("${parent} is not available")
+                        return 1u8
+                    }
+                    let mk = try { std.sys.Fs.make_dir_all(dest.clone())?; true } catch { _ => false }
+                    if !mk {
+                        print_err("could not create ${dest}")
+                        return 1u8
+                    }
+                }
+            }
+            if dest == default_dest {
+                let _ = cfg.pairs[idx.to_u64()].folder_locals.remove(folder)
+            } else {
+                cfg.pairs[idx.to_u64()].folder_locals.insert(folder.clone(), dest)
+            }
+            cfg.pairs[idx.to_u64()].needs_resync = true
+            if config.effective_engine(pair) == "drive" {
+                let _ = try { state.reset_drive_state(pair.id)?; true } catch { _ => false }
+            }
+            let ok = try { config.save_config(cfg)?; true } catch { _ => false }
+            if !ok {
+                print_err("failed to save config")
+                return 1u8
+            }
+            if config.pair_filter_names(cfg.pairs[idx.to_u64()]).len() > 0u64 {
+                let _ = try { config.write_pair_filters(cfg.pairs[idx.to_u64()])?; true } catch { _ => false }
+            }
+        }
+        return cmd_folders(pair_id)
+    }
+    print_err("usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
+    1u8
+}
+
+priv fn cmd_set_root(pair_id: str, dest_raw: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if paths.bisync_running() {
+        print_err("stop EvoSync sync before changing an account location")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let idx = config.pair_index(cfg, pair_id)
+    if idx < 0 {
+        print_err("unknown pair: ${pair_id}")
+        return 1u8
+    }
+    let dest = match clean_abs_path(dest_raw) {
+        .Some(c) => c,
+        .None => {
+            print_err("folder path must be absolute")
+            return 1u8
+        },
+    }
+    let pair = cfg.pairs[idx.to_u64()].clone()
+    if dest != pair.local {
+        for other in cfg.pairs {
+            if other.id == pair.id {
+                continue
+            }
+            if config.paths_overlap(other.local, dest) {
+                print_err("${dest} overlaps ${other.local}")
+                return 1u8
+            }
+            for fk in other.folder_locals.keys_view() {
+                match other.folder_locals.get_view(fk) {
+                    .Some(fl) => {
+                        if config.paths_overlap(fl.to_owned(), dest) {
+                            print_err("${dest} overlaps ${fl}")
+                            return 1u8
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        for fk in pair.folder_locals.keys_view() {
+            match pair.folder_locals.get_view(fk) {
+                .Some(fl) => {
+                    if config.paths_overlap(fl.to_owned(), dest) {
+                        print_err("${dest} overlaps ${fl}")
+                        return 1u8
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !is_dir_exists(dest) {
+            let parent = paths.dir_name(dest)
+            if !is_dir_exists(parent) {
+                print_err("${parent} is not available")
+                return 1u8
+            }
+            let mk = try { std.sys.Fs.make_dir_all(dest.clone())?; true } catch { _ => false }
+            if !mk {
+                print_err("could not create ${dest}")
+                return 1u8
+            }
+        }
+        cfg.pairs[idx.to_u64()].local = dest
+        cfg.pairs[idx.to_u64()].needs_resync = true
+        if config.effective_engine(pair) == "drive" {
+            let _ = try { state.reset_drive_state(pair.id)?; true } catch { _ => false }
+        }
+        let ok = try { config.save_config(cfg)?; true } catch { _ => false }
+        if !ok {
+            print_err("failed to save config")
+            return 1u8
+        }
+        state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    }
+    cmd_folders(pair_id)
+}
+
+priv fn select_pairs(cfg: config.Config, pair_id: str) -> Option<Vec<config.Pair>> {
+    if pair_id.len() == 0u64 {
+        return .Some(cfg.pairs.clone())
+    }
+    match config.pair_by_id(cfg, pair_id) {
+        .Some(p) => .Some([p]),
+        .None => .None,
+    }
+}
+
+priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> bool needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let client = try {
+        drive.DriveClient.open(pair, cfg)?
+    } catch {
+        e => {
+            print_err("${pair.id}: ${e.message}")
+            return false
+        },
+    }
+    defer drive.DriveClient.close(move client)
+    let opts = sync.SyncOptions {
+        dry_run: dry_run,
+        remote_only: false,
+        concurrency: sync.DEFAULT_CONCURRENCY,
+        max_deletes: sync.DEFAULT_MAX_DELETES,
+        hostname: paths.hostname(),
+    }
+    let stats = try {
+        sync.sync_drive_pair(client, cfg, pair, opts, false)?
+    } catch {
+        e => {
+            print_err("${pair.id}: ${e.message}")
+            return false
+        },
+    }
+    for ev in stats.events {
+        if ev.action != "adopt" {
+            print_out("  ${ev.action}: ${ev.rel}")
+            if !dry_run {
+                state.record_drive_event(pair.id, ev.action, ev.rel, ev.file_id)
+            }
+        }
+    }
+    let mode_lbl = if dry_run { "dry-run" } else { "synced" }
+    print_out("${pair.id} (${mode_lbl}): adopted=${stats.adopted} downloaded=${stats.downloaded} uploaded=${stats.uploaded} moved=${stats.moved} trashed=${stats.trashed} conflicts=${stats.conflicts}")
+    true
+}
+
+priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if paths.daemon_running() || paths.bisync_running() {
+        print_err("stop EvoSync sync before a dry-run")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let code: u8 = 0u8
+    for pair in pairs {
+        if !config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            code = 1u8
+            continue
+        }
+        print_out("== dry-run ${pair.id} ==")
+        if !run_drive_cli(cfg, pair, true) {
+            return 1u8
+        }
+    }
+    code
+}
+
+priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if paths.daemon_running() {
+        print_err("stop the EvoSync daemon before bootstrap")
+        return 1u8
+    }
+    if paths.bisync_running() {
+        print_err("a EvoSync bisync is already running")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    for pair in pairs {
+        if !config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            return 1u8
+        }
+        print_out("== bootstrap ${pair.id} ==")
+        let _ = try { state.reset_drive_state(pair.id)?; true } catch { _ => false }
+        if !run_drive_cli(cfg, pair, false) {
+            return 1u8
+        }
+        state.mark_bootstrapped(pair.id)
+    }
+    update_totals(cfg)
+    state.checkpoint_drive_db()
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    print_out("bootstrapped")
+    0u8
+}
+
+priv fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if paths.daemon_running() || paths.bisync_running() {
+        print_err("stop EvoSync sync before a manual sync")
+        return 1u8
+    }
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let pairs = match select_pairs(cfg, pair_id) {
+        .Some(ps) => ps,
+        .None => {
+            print_err("unknown pair: ${pair_id}")
+            return 1u8
+        },
+    }
+    let code: u8 = 0u8
+    for pair in pairs {
+        if !config.remote_ready(pair) {
+            print_err("${pair.id}: not signed in")
+            code = 1u8
+            continue
+        }
+        if !run_drive_cli(cfg, pair, false) {
+            return 1u8
+        }
+    }
+    update_totals(cfg)
+    state.checkpoint_drive_db()
+    state.save_status(state.collect_status(cfg, false, [], [], paths.daemon_running()))
+    code
+}
+
+priv fn cmd_open(pair_id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cfg = try {
+        config.ensure_config()?
+    } catch {
+        _ => {
+            print_err("failed to load config")
+            return 1u8
+        },
+    }
+    let target_opt: Option<config.Pair> = if pair_id.len() > 0u64 {
+        config.pair_by_id(cfg, pair_id)
+    } else if cfg.pairs.len() > 0u64 {
+        Option.Some(cfg.pairs[0u64].clone())
+    } else {
+        Option.None
+    }
+    let pair = match target_opt {
+        .Some(p) => p,
+        .None => {
+            if pair_id.len() > 0u64 {
+                print_err("unknown pair: ${pair_id}")
+            } else {
+                print_err("no pair configured")
+            }
+            return 1u8
+        },
+    }
+    if pair.local.len() == 0u64 {
+        print_err("no local folder")
+        return 1u8
+    }
+    let has_thunar = match std.sys.which("thunar", .AllowScripts) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let cmd = if has_thunar {
+        let has_dbus = match std.sys.which("dbus-run-session", .AllowScripts) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if has_dbus {
+            make_cmd("sh", ["-c", "nohup dbus-run-session -- thunar --window --class=floating-window --name=floating-window \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+        } else {
+            make_cmd("sh", ["-c", "nohup thunar --window --class=floating-window --name=floating-window \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+        }
+    } else {
+        make_cmd("sh", ["-c", "nohup xdg-open \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+    }
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+    0u8
+}
+
+// ---- Daemon Loop ----
+
+priv fn sig_triggered(sig: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        match std.sys.Signals.try_recv(sig)? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn wait_or_wake(
+    wait_ms: i64,
+    sig: std.sys.SignalWatcher,
+    move w_opt: Option<watcher.DriveWatcher>,
+) -> (bool, Option<watcher.DriveWatcher>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } {
+    let start = paths.mono_ns()
+    let target_ns = if wait_ms > 0 { wait_ms.to_u64() * 1000000u64 } else { 0u64 }
+    loop {
+        if sig_triggered(sig) {
+            return (false, move w_opt)
+        }
+        let elapsed = paths.mono_ns() - start
+        if elapsed >= target_ns {
+            return (true, move w_opt)
+        }
+        let rem_ms = (target_ns - elapsed) / 1000000u64
+        let step_ms: u64 = if rem_ms > 250u64 { 250u64 } else if rem_ms < 10u64 { 10u64 } else { rem_ms }
+        match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                let ready = mut_w.poll(step_ms)
+                w_opt = .Some(move mut_w)
+                if ready {
+                    return (true, move w_opt)
+                }
+            },
+            .None => {
+                w_opt = .None
+                sleep_ms(step_ms.to_i64())
+            },
+        }
+    }
+}
+
+priv fn run_daemon_inner() -> u8 needs {
+    http.Client,
+    std.Log,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let _ = try { paths.ensure_private_dir(paths.state_dir())?; true } catch { _ => false }
+    let pid_text = "${std.sys.Process.pid()}\n"
+    let _ = try { paths.write_text_atomic(paths.pid_file(), pid_text)?; true } catch { _ => false }
+
+    let sig = try {
+        std.sys.Signals.open([.Term, .Int])?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Fs.remove(paths.pid_file())?; true } catch { _ => false }
+            print_err("failed to register signal watcher")
+            return 1u8
+        },
+    }
+
+    let w_opt: Option<watcher.DriveWatcher> = try {
+        Option.Some(watcher.DriveWatcher.open()?)
+    } catch {
+        _ => {
+            log_err("inotify watcher unavailable (falling back to polling)")
+            Option<watcher.DriveWatcher>.None
+        },
+    }
+
+    log_info("evosync blood daemon started (pid=${std.sys.Process.pid()})")
+    let init_cfg = try { config.ensure_config()? } catch { _ => config.default_config() }
+    state.save_status(state.collect_status(init_cfg, false, [], [], true))
+
+    let last_totals_ns: u64 = 0u64
+    let last_full_scan: Map<str, u64> = Map.new()
+    let host = paths.hostname()
+
+    loop {
+        if sig_triggered(sig) {
+            break
+        }
+        let cfg_opt = try {
+            Option.Some(config.ensure_config()?)
+        } catch {
+            _ => Option<config.Config>.None,
+        }
+        let cfg = match cfg_opt {
+            .Some(c) => c,
+            .None => {
+                state.save_status(empty_status_json("failed to load config"))
+                let (cont, w2) = wait_or_wake(5000, sig, move w_opt)
+                w_opt = move w2
+                if cont { continue } else { break }
+            },
+        }
+
+        // Sync inotify watches with latest config pairs.
+        match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                mut_w.sync_pairs(cfg.pairs)
+                w_opt = .Some(move mut_w)
+            },
+            .None => { w_opt = .None },
+        }
+
+        if state.is_paused() {
+            state.save_status(state.collect_status(cfg, false, [], [], true))
+            let (cont, w2) = wait_or_wake(2000, sig, move w_opt)
+            w_opt = move w2
+            if cont { continue } else { break }
+        }
+
+        refresh_quotas_if_stale(cfg)
+
+        let (dirty_pairs, has_watcher) = match move w_opt {
+            .Some(w) => {
+                let mut_w = move w
+                let d = mut_w.take_dirty()
+                w_opt = .Some(move mut_w)
+                (d, true)
+            },
+            .None => {
+                w_opt = .None
+                (Map.new<str, bool>(), false)
+            },
+        }
+
+        let errors: Vec<str> = []
+        let any_changed = false
+        let all_drive = cfg.pairs.len() > 0u64
+
+        for pair in cfg.pairs {
+            let eng = config.effective_engine(pair)
+            if eng != "drive" {
+                all_drive = false
+            }
+            if sig_triggered(sig) || state.is_paused() {
+                break
+            }
+            if !config.remote_ready(pair) {
+                let lbl = if pair.email.len() > 0u64 { pair.email.clone() } else { pair.id.clone() }
+                errors.push("${lbl}: Google Drive is not signed in")
+                continue
+            }
+            if state.is_pair_paused(pair.id) {
+                continue
+            }
+            if !is_dir_exists(pair.local) {
+                errors.push("${pair.local} is not mounted")
+                continue
+            }
+
+            let now_m = paths.mono_ns()
+            let remote_only = if eng == "drive" && has_watcher {
+                let last_fs = match last_full_scan.get_view(pair.id) {
+                    .Some(ts) => ts.to_owned(),
+                    .None => 0u64,
+                }
+                let needs_full = dirty_pairs.contains(pair.id) || last_fs == 0u64 || (now_m - last_fs) >= DRIVE_FULL_SCAN_NS.to_u64()
+                !needs_full
+            } else {
+                false
+            }
+
+            if !remote_only {
+                state.save_status(state.collect_status(cfg, true, [], errors, true))
+            }
+
+            // Suppress self-generated inotify events during sync.
+            match move w_opt {
+                .Some(w) => {
+                    let mut_w = move w
+                    mut_w.suppress_for_ms(pair.id, 86400000)
+                    w_opt = .Some(move mut_w)
+                },
+                .None => { w_opt = .None },
+            }
+
+            let c_opt = try {
+                Option.Some(drive.DriveClient.open(pair, cfg)?)
+            } catch {
+                e => {
+                    let emsg = "${pair.id}: ${e.message}"
+                    errors.push(emsg.clone())
+                    log_err(emsg)
+                    Option<drive.DriveClient>.None
+                },
+            }
+
+            match c_opt {
+                .Some(client) => {
+                    let opts = sync.SyncOptions {
+                        dry_run: false,
+                        remote_only: remote_only,
+                        concurrency: sync.DEFAULT_CONCURRENCY,
+                        max_deletes: sync.DEFAULT_MAX_DELETES,
+                        hostname: host.clone(),
+                    }
+                    let sync_res = try {
+                        Option.Some(sync.sync_drive_pair(client, cfg, pair, opts, true)?)
+                    } catch {
+                        e => {
+                            let emsg = "${pair.id}: ${e.message}"
+                            errors.push(emsg.clone())
+                            log_err(emsg)
+                            Option<sync.SyncStats>.None
+                        },
+                    }
+                    drive.DriveClient.close(move client)
+                    match sync_res {
+                        .Some(st) => {
+                            if !remote_only {
+                                last_full_scan.insert(pair.id.clone(), paths.mono_ns())
+                            }
+                            for ev in st.events {
+                                if ev.action != "adopt" {
+                                    log_info("drive[${pair.id}] ${ev.action} ${ev.rel}")
+                                    state.record_drive_event(pair.id, ev.action, ev.rel, ev.file_id)
+                                    if ev.action == "download" || ev.action == "upload" || ev.action == "conflict" {
+                                        let prov = if pair.provider.len() > 0u64 { pair.provider.clone() } else { "Google Drive" }
+                                        state.append_recent(paths.base_name(ev.rel), prov)
+                                    }
+                                }
+                            }
+                            let total_ops = st.adopted + st.downloaded + st.uploaded + st.moved + st.trashed + st.conflicts
+                            if total_ops > 0 {
+                                any_changed = true
+                                log_info("drive[${pair.id}] done: adopted=${st.adopted} down=${st.downloaded} up=${st.uploaded} moved=${st.moved} trashed=${st.trashed} conflicts=${st.conflicts}")
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+
+            // 500ms grace window after sync so kernel-queued events from our own writes don't re-trigger.
+            match move w_opt {
+                .Some(w) => {
+                    let mut_w = move w
+                    mut_w.suppress_for_ms(pair.id, 500)
+                    w_opt = .Some(move mut_w)
+                },
+                .None => { w_opt = .None },
+            }
+        }
+
+        let now_t = paths.mono_ns()
+        if any_changed || last_totals_ns == 0u64 || (now_t - last_totals_ns) >= TOTALS_REFRESH_NS.to_u64() {
+            update_totals(cfg)
+            state.checkpoint_drive_db()
+            last_totals_ns = now_t
+        }
+
+        state.save_status(state.collect_status(cfg, false, [], errors, true))
+
+        let wait_ms = if all_drive {
+            DRIVE_REMOTE_POLL_MS
+        } else {
+            let sec = if cfg.interval_sec < 30 { 30 } else { cfg.interval_sec }
+            sec * 1000
+        }
+        let (cont, w2) = wait_or_wake(wait_ms, sig, move w_opt)
+        w_opt = move w2
+        if !cont {
+            break
+        }
+    }
+
+    log_info("evosync blood daemon stopping cleanly")
+    match move w_opt {
+        .Some(w) => watcher.DriveWatcher.close(move w),
+        .None => {},
+    }
+    let _ = try { std.sys.Signals.close(move sig)?; true } catch { _ => false }
+    let final_cfg = try { config.ensure_config()? } catch { _ => config.default_config() }
+    state.save_status(state.collect_status(final_cfg, false, [], [], false))
+    let _ = try { std.sys.Fs.remove(paths.pid_file())?; true } catch { _ => false }
+    0u8
+}
+
+priv fn cmd_daemon() -> u8 needs {
+    http.Client,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if paths.daemon_running() {
+        print_err("evosync daemon already running")
+        return 1u8
+    }
+    let log_cfg = log.File.Config {
+        path: paths.log_file(),
+        min_level: .Info,
+        mode: 384u32,
+        max_bytes: 2097152u64,
+        keep: 2u8,
+        create_parent_dir: true,
+    }
+    try {
+        provide { std.Log.Null, log.File(move log_cfg) } {
+            run_daemon_inner()
+        }
+    } catch {
+        _ => {
+            provide { std.Log.Null } {
+                run_daemon_inner()
+            }
+        },
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs {
+    http.Client,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    if args.len() < 1u64 {
+        print_err("usage: evosync status|daemon|start|stop|pause|resume|add|remove|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
+        return 1u8
+    }
+    let cmd = args[0u64]
+    if cmd == "status" {
+        return cmd_status()
+    }
+    if cmd == "daemon" {
+        return cmd_daemon()
+    }
+    if cmd == "start" {
+        return cmd_start()
+    }
+    if cmd == "stop" {
+        return cmd_stop()
+    }
+    if cmd == "pause" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_pause(p)
+    }
+    if cmd == "resume" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_resume(p)
+    }
+    if cmd == "add" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync add <name> [local-folder]")
+            return 1u8
+        }
+        let loc = if args.len() > 2u64 { args[2u64] } else { "" }
+        return cmd_add(args[1u64], loc)
+    }
+    if cmd == "remove" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync remove <pair>")
+            return 1u8
+        }
+        return cmd_remove(args[1u64])
+    }
+    if cmd == "connect" {
+        if args.len() < 2u64 {
+            print_err("usage: evosync connect <pair>")
+            return 1u8
+        }
+        return cmd_connect(args[1u64])
+    }
+    if cmd == "set-client" {
+        if args.len() < 3u64 {
+            print_err("usage: evosync set-client <client_id> <client_secret>")
+            return 1u8
+        }
+        return cmd_set_client(args[1u64], args[2u64])
+    }
+    if cmd == "set-engine" {
+        if args.len() < 3u64 {
+            print_err("usage: evosync set-engine <pair> drive|bisync")
+            return 1u8
+        }
+        return cmd_set_engine(args[1u64], args[2u64])
+    }
+    if cmd == "folders" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_folders(p)
+    }
+    if cmd == "set-folder" {
+        if args.len() < 4u64 {
+            print_err("usage: evosync set-folder <pair> <folder> include|exclude|path [dir]")
+            return 1u8
+        }
+        let dest = if args.len() > 4u64 { args[4u64] } else { "" }
+        return cmd_set_folder(args[1u64], args[2u64], args[3u64], dest)
+    }
+    if cmd == "set-root" {
+        if args.len() < 3u64 {
+            print_err("usage: evosync set-root <pair> <dir>")
+            return 1u8
+        }
+        return cmd_set_root(args[1u64], args[2u64])
+    }
+    if cmd == "dry-run" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_dry_run(p)
+    }
+    if cmd == "bootstrap" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_bootstrap(p)
+    }
+    if cmd == "sync" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_sync(p)
+    }
+    if cmd == "open" {
+        let p = if args.len() > 1u64 { args[1u64] } else { "" }
+        return cmd_open(p)
+    }
+    print_err("unknown command: ${cmd}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        std.Log.Null,
+        http.DnsLookup,
+        http.Client.Live,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        dispatch(args)
+    }
+}

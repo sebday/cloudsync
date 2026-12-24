@@ -1,0 +1,28 @@
+namespace paths
+
+pub fn bench_streaming_md5_128k(mut b: std.perf.Bencher) -> u64 {
+    let chunk: Vec<u8> = Vec.with_capacity(131072u64)
+    let i: u64 = 0u64
+    while i < 131072u64 {
+        chunk.push(((i * 31u64 + 7u64) % 251u64).to_u8())
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let h = Md5Hasher.new()
+        h.update(chunk)
+        let hex = hex_lower(h.finish())
+        acc += hex.len()
+    }
+    acc
+}
+
+pub fn bench_url_encode_drive_path(mut b: std.perf.Bencher) -> u64 {
+    let sample = "Projects/2026 Audio & Video (Master)/track #01 [final].flac"
+    let acc: u64 = 0u64
+    while b.step() {
+        let enc = url_encode(sample)
+        acc += enc.len()
+    }
+    acc
+}

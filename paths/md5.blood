@@ -1,0 +1,213 @@
+namespace paths
+
+/// Streaming RFC 1321 MD5 for hashing multi-GB synced files in constant memory (128 KiB buffer).
+pub struct Md5Hasher {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    total_len: u64,
+    buf: Vec<u8>,
+}
+
+const MD5_K: [u32; 64] = [
+    0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+    0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+    0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+    0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+    0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+    0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+    0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+    0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+    0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+    0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+    0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+    0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+    0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+    0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+    0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+    0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+]
+
+const MD5_S: [u32; 64] = [
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+    5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+    5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+]
+
+pub fn Md5Hasher.new() -> Md5Hasher {
+    Md5Hasher {
+        a: 0x67452301u32,
+        b: 0xefcdab89u32,
+        c: 0x98badcfeu32,
+        d: 0x10325476u32,
+        total_len: 0u64,
+        buf: Vec.with_capacity(64u64),
+    }
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn Md5Hasher.compress(mut h: Md5Hasher, block: [u8], off: u64) {
+    let m: [u32; 16] = [0u32; 16]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        m[j] = read_u32_le(block, off + j * 4u64)
+        j += 1u64
+    }
+    let a = h.a
+    let b = h.b
+    let c = h.c
+    let d = h.d
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let f: u32 = 0u32
+        let g: u64 = 0u64
+        if i < 16u64 {
+            f = (b & c) | ((~b) & d)
+            g = i
+        } else if i < 32u64 {
+            f = (d & b) | ((~d) & c)
+            g = (5u64 * i + 1u64) % 16u64
+        } else if i < 48u64 {
+            f = b ^ c ^ d
+            g = (3u64 * i + 5u64) % 16u64
+        } else {
+            f = c ^ (b | (~d))
+            g = (7u64 * i) % 16u64
+        }
+        let tmp = d
+        d = c
+        c = b
+        let sum = a + f + MD5_K[i] + m[g]
+        b = b + rotl32(sum, MD5_S[i])
+        a = tmp
+        i += 1u64
+    }
+    h.a = h.a + a
+    h.b = h.b + b
+    h.c = h.c + c
+    h.d = h.d + d
+}
+
+pub fn Md5Hasher.update(mut h: Md5Hasher, data: [u8]) {
+    let n = data.len
+    if n == 0u64 {
+        return
+    }
+    h.total_len += n
+    let pos: u64 = 0u64
+    if h.buf.len() > 0u64 {
+        while pos < n && h.buf.len() < 64u64 {
+            h.buf.push(data[pos])
+            pos += 1u64
+        }
+        if h.buf.len() == 64u64 {
+            let blk = h.buf.clone()
+            h.buf.clear()
+            h.compress(blk, 0u64)
+        }
+    }
+    while pos + 64u64 <= n {
+        h.compress(data, pos)
+        pos += 64u64
+    }
+    while pos < n {
+        h.buf.push(data[pos])
+        pos += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn Md5Hasher.finish(mut h: Md5Hasher) -> [u8; 16] {
+    let bit_len = h.total_len * 8u64
+    let pad: Vec<u8> = [0x80u8]
+    let rem = (h.buf.len() + 1u64) % 64u64
+    let zeros = if rem <= 56u64 { 56u64 - rem } else { 120u64 - rem }
+    let z: u64 = 0u64
+    while z < zeros {
+        pad.push(0u8)
+        z += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 8u64 {
+        pad.push(((bit_len >> (k * 8u64)) & 0xffu64).to_u8())
+        k += 1u64
+    }
+    // Append padding without altering total_len
+    let saved_len = h.total_len
+    h.update(pad)
+    h.total_len = saved_len
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [h.a, h.b, h.c, h.d]
+    let w: u64 = 0u64
+    while w < 4u64 {
+        let v = words[w]
+        out[w * 4u64] = (v & 0xffu32).to_u8()
+        out[w * 4u64 + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[w * 4u64 + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[w * 4u64 + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+        w += 1u64
+    }
+    out
+}
+
+pub fn md5_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.md5(data)
+    hex_lower(digest)
+}
+
+pub fn md5_file_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = Md5Hasher.new()
+    let buf = std.bytes.Bytes.with_capacity(131072u64)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        hasher.update(buf.view_of())
+        continue
+    }
+    let digest = hasher.finish()
+    hex_lower(digest)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest = h.finish()
+    hex_lower(digest)
+}
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b = bytes[i].to_u64()
+        out.push_byte(digits.byte((b >> 4u64) & 0xfu64))
+        out.push_byte(digits.byte(b & 0xfu64))
+        i += 1u64
+    }
+    out
+}

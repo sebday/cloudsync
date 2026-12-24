@@ -1,0 +1,819 @@
+namespace config
+
+pub const DEFAULT_FILTERS: str = "# Ignore desktop junk and temporary files\n- .Trash-*/**\n- .insync/**\n- .DS_Store\n- .~*\n- ~$*\n- *.gdoc\n- *.gsheet\n- *.gslides\n- *.gdraw\n- *.gform\n- *.gdsheet\n- *.gddoc\n- *.gdslides\n- *.gdlink\n- *.gdform\n- *.gmap\n- *.gsite\n- *.insyncdl\n"
+
+pub const DRIVE_FOLDER_MIME: str = "application/vnd.google-apps.folder"
+
+pub struct Pair {
+    pub id: str,
+    pub name: str,
+    pub email: str,
+    pub provider: str,
+    pub remote: str,
+    pub remote_path: str,
+    pub local: str,
+    pub engine: str,
+    pub exclude: Vec<str>,
+    pub folder_locals: Map<str, str>,
+    pub needs_resync: bool,
+}
+
+pub struct Config {
+    pub interval_sec: i64,
+    pub client_id: str,
+    pub client_secret: str,
+    pub pairs: Vec<Pair>,
+}
+
+pub struct RcloneToken {
+    pub access_token: str,
+    pub token_type: str,
+    pub refresh_token: str,
+    pub expiry: str,
+}
+
+pub struct RcloneSection {
+    pub token_json: str,
+    pub client_id: str,
+    pub client_secret: str,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        interval_sec: 120,
+        client_id: "",
+        client_secret: "",
+        pairs: [],
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => x.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+pub fn valid_folder_name(name: str) -> bool {
+    let s = name.trim()
+    s.len() > 0u64 && s != "." && s != ".." && !s.contains("/") && !s.contains("\\")
+}
+
+pub fn clean_exclude(raw: Vec<str>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for item in raw {
+        let s = item.trim()
+        if !valid_folder_name(s) || seen.contains(s) {
+            continue
+        }
+        seen.insert(s.clone(), true)
+        out.push(s)
+    }
+    out
+}
+
+pub fn parse_config_json(text: str) -> Config needs { std.sys.Env } fails { std.json.Bad } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return default_config()
+    }
+    let root = std.json.Value.parse(trimmed)?
+    let interval = json_i64(root, "intervalSec", 120)
+    if interval <= 0 {
+        interval = 120
+    } else if interval < 30 {
+        interval = 30
+    }
+    let client_id = json_str(root, "clientId").trim()
+    let client_secret = json_str(root, "clientSecret").trim()
+    let pairs: Vec<Pair> = []
+    match root.get_view("pairs") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match arr.at_view(i) {
+                        .Some(pv) => {
+                            let p = pv.to_owned()
+                            let id = json_str(p, "id").trim()
+                            let local = paths.expand_home(json_str(p, "local").trim())
+                            let remote = json_str(p, "remote").trim()
+                            if id.len() > 0u64 && local.len() > 0u64 && remote.len() > 0u64 {
+                                let name = json_str(p, "name").trim()
+                                let provider = json_str(p, "provider").trim()
+                                let raw_eng = std.text.lower(json_str(p, "engine").trim())
+                                let engine = if raw_eng == "drive" || raw_eng == "bisync" { raw_eng } else { "" }
+                                let ex_raw: Vec<str> = []
+                                match p.get_view("exclude") {
+                                    .Some(earr) => {
+                                        if earr.is_array() {
+                                            let j: u64 = 0u64
+                                            while j < earr.len() {
+                                                match earr.at_view(j) {
+                                                    .Some(ev) => {
+                                                        let s = ev.as_str() ?? ""
+                                                        if s.len() > 0u64 {
+                                                            ex_raw.push(s)
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                                j += 1u64
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                let fl: Map<str, str> = Map.new()
+                                match p.get_view("folderLocals") {
+                                    .Some(fobj_v) => {
+                                        let fobj = fobj_v.to_owned()
+                                        if fobj.is_object() {
+                                            for k in paths.json_obj_keys(fobj) {
+                                                if !valid_folder_name(k) {
+                                                    continue
+                                                }
+                                                match fobj.get_view(k) {
+                                                    .Some(fv) => {
+                                                        let dest = paths.expand_home((fv.as_str() ?? "").trim())
+                                                        if dest.len() > 0u64 {
+                                                            fl.insert(k.clone(), dest)
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                pairs.push(Pair {
+                                    id: id.clone(),
+                                    name: if name.len() > 0u64 { name } else { id },
+                                    email: json_str(p, "email").trim(),
+                                    provider: if provider.len() > 0u64 { provider } else { "Google Drive" },
+                                    remote: remote,
+                                    remote_path: paths.clean_rel(json_str(p, "remotePath")),
+                                    local: local,
+                                    engine: engine,
+                                    exclude: clean_exclude(ex_raw),
+                                    folder_locals: fl,
+                                    needs_resync: json_bool(p, "needsResync"),
+                                })
+                            }
+                        },
+                        .None => {},
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    Config {
+        interval_sec: interval,
+        client_id: client_id,
+        client_secret: client_secret,
+        pairs: pairs,
+    }
+}
+
+pub fn encode_config_json(cfg: Config) -> std.json.Value {
+    let o = std.json.object()
+    o.push("intervalSec", std.json.Value.from_i64(cfg.interval_sec))
+    o.push("clientId", std.json.Value.Str(cfg.client_id.clone()))
+    o.push("clientSecret", std.json.Value.Str(cfg.client_secret.clone()))
+    let parr: Vec<std.json.Value> = []
+    for p in cfg.pairs {
+        let po = std.json.object()
+        po.push("id", std.json.Value.Str(p.id.clone()))
+        po.push("name", std.json.Value.Str(p.name.clone()))
+        po.push("email", std.json.Value.Str(p.email.clone()))
+        po.push("provider", std.json.Value.Str(p.provider.clone()))
+        po.push("remote", std.json.Value.Str(p.remote.clone()))
+        po.push("remotePath", std.json.Value.Str(p.remote_path.clone()))
+        po.push("local", std.json.Value.Str(p.local.clone()))
+        if p.engine.len() > 0u64 {
+            po.push("engine", std.json.Value.Str(p.engine.clone()))
+        }
+        if p.exclude.len() > 0u64 {
+            let ea: Vec<std.json.Value> = []
+            for ex in p.exclude {
+                ea.push(std.json.Value.Str(ex.clone()))
+            }
+            po.push("exclude", paths.json_list(ea))
+        }
+        if p.folder_locals.len() > 0u64 {
+            let fo = std.json.object()
+            for k in p.folder_locals.keys_view() {
+                match p.folder_locals.get_view(k) {
+                    .Some(v) => fo.push(k.clone(), std.json.Value.Str(v.to_owned())),
+                    .None => {},
+                }
+            }
+            po.push("folderLocals", fo.finish())
+        }
+        if p.needs_resync {
+            po.push("needsResync", std.json.Value.Bool(true))
+        }
+        parr.push(po.finish())
+    }
+    o.push("pairs", paths.json_list(parr))
+    o.finish()
+}
+
+pub fn ensure_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    paths.ensure_private_dir(paths.config_dir())?
+    paths.ensure_private_dir(paths.state_dir())?
+    let cf = paths.config_file()
+    if !(std.sys.Fs.exists(cf) ?? false) {
+        paths.write_json_atomic(cf, encode_config_json(default_config()))?
+    }
+    let ff = paths.filters_file()
+    if !(std.sys.Fs.exists(ff) ?? false) {
+        paths.write_text_atomic(ff, DEFAULT_FILTERS)?
+    }
+    let rf = paths.rclone_config_file()
+    if !(std.sys.Fs.exists(rf) ?? false) {
+        paths.write_text_atomic(rf, "")?
+    }
+    load_config()?
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cf = paths.config_file()
+    if !(std.sys.Fs.exists(cf) ?? false) {
+        return default_config()
+    }
+    let raw = std.sys.Fs.read_text(cf)?
+    parse_config_json(raw)?
+}
+
+pub fn save_config(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    paths.write_json_atomic(paths.config_file(), encode_config_json(cfg))?
+}
+
+pub fn pair_index(cfg: Config, pair_id: str) -> i64 {
+    let i: u64 = 0u64
+    while i < cfg.pairs.len() {
+        if cfg.pairs[i].id == pair_id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1
+}
+
+pub fn pair_by_id(cfg: Config, pair_id: str) -> Option<Pair> {
+    let idx = pair_index(cfg, pair_id)
+    if idx < 0 {
+        .None
+    } else {
+        .Some(cfg.pairs[idx.to_u64()].clone())
+    }
+}
+
+pub fn effective_engine(pair: Pair) -> str {
+    if pair.engine == "drive" { "drive" } else { "bisync" }
+}
+
+pub fn remote_spec(pair: Pair) -> str {
+    let out = pair.remote.clone()
+    out.push(":")
+    let rp = paths.clean_rel(pair.remote_path)
+    if rp.len() > 0u64 {
+        out.push(rp)
+    }
+    out
+}
+
+pub fn default_folder_local(pair: Pair, folder: str) -> str {
+    std.path.join(pair.local, folder)
+}
+
+pub fn folder_local(pair: Pair, folder: str) -> str {
+    match pair.folder_locals.get_view(folder) {
+        .Some(dest) => {
+            let owned = dest.to_owned()
+            if owned.len() > 0u64 { owned } else { default_folder_local(pair, folder) }
+        },
+        .None => default_folder_local(pair, folder),
+    }
+}
+
+pub fn is_relocated_folder(pair: Pair, folder: str) -> bool {
+    match pair.folder_locals.get_view(folder) {
+        .Some(dest) => dest.len() > 0u64 && dest != default_folder_local(pair, folder),
+        .None => false,
+    }
+}
+
+pub fn is_excluded_folder(pair: Pair, folder: str) -> bool {
+    for ex in pair.exclude {
+        if ex == folder {
+            return true
+        }
+    }
+    false
+}
+
+pub fn skipped_root(pair: Pair, folder: str) -> bool {
+    is_excluded_folder(pair, folder) || is_relocated_folder(pair, folder)
+}
+
+pub fn first_segment(rel: str) -> str {
+    let clean = paths.clean_rel(rel)
+    if clean.len() == 0u64 {
+        return ""
+    }
+    let slash = try {
+        clean.find("/")?
+    } catch {
+        std.NotFound => return clean,
+    }
+    clean[0..slash].clone()
+}
+
+pub fn excluded_path(pair: Pair, rel: str) -> bool {
+    let top = first_segment(rel)
+    top.len() > 0u64 && is_excluded_folder(pair, top)
+}
+
+pub fn local_path_for_rel(pair: Pair, rel: str) -> str {
+    let clean = paths.clean_rel(rel)
+    if clean.len() == 0u64 {
+        return pair.local.clone()
+    }
+    let top = first_segment(clean)
+    if is_relocated_folder(pair, top) {
+        let base = folder_local(pair, top)
+        if clean.len() == top.len() {
+            return base
+        }
+        return std.path.join(base, clean[top.len() + 1u64..clean.len()].clone())
+    }
+    std.path.join(pair.local, clean)
+}
+
+pub fn rel_for_local_path(pair: Pair, abs_path: str) -> str {
+    // Check relocated folders first (they may be outside pair.local).
+    for folder in pair.folder_locals.keys_view() {
+        if is_excluded_folder(pair, folder) {
+            continue
+        }
+        let base = folder_local(pair, folder)
+        if abs_path == base {
+            return folder.clone()
+        }
+        let prefix = base.clone()
+        if !prefix.ends_with("/") {
+            prefix.push("/")
+        }
+        if abs_path.starts_with(prefix) {
+            let rest = abs_path[prefix.len()..abs_path.len()].clone()
+            let out = folder.clone()
+            out.push("/")
+            out.push(rest)
+            return paths.clean_rel(out)
+        }
+    }
+    if abs_path == pair.local {
+        return ""
+    }
+    let root_prefix = pair.local.clone()
+    if !root_prefix.ends_with("/") {
+        root_prefix.push("/")
+    }
+    if abs_path.starts_with(root_prefix) {
+        return paths.clean_rel(abs_path[root_prefix.len()..abs_path.len()].clone())
+    }
+    ""
+}
+
+pub fn drive_ignored(rel: str) -> bool {
+    let clean = paths.clean_rel(rel)
+    if clean.len() == 0u64 {
+        return true
+    }
+    for seg in clean.split("/") {
+        if seg.len() == 0u64 || seg == "." || seg == ".." || seg == ".insync" {
+            return true
+        }
+        if seg.starts_with(".Trash-") || seg.starts_with(".evosync-tmp-") {
+            return true
+        }
+    }
+    let base = paths.base_name(clean)
+    if base == "RCLONE_TEST" || base == ".DS_Store" || base.starts_with(".~") || base.starts_with("~$") {
+        return true
+    }
+    let low = std.text.lower(base)
+    low.ends_with(".gdoc")
+        || low.ends_with(".gsheet")
+        || low.ends_with(".gslides")
+        || low.ends_with(".gdraw")
+        || low.ends_with(".gform")
+        || low.ends_with(".gdsheet")
+        || low.ends_with(".gddoc")
+        || low.ends_with(".gdslides")
+        || low.ends_with(".gdlink")
+        || low.ends_with(".gdform")
+        || low.ends_with(".gmap")
+        || low.ends_with(".gsite")
+        || low.ends_with(".insyncdl")
+}
+
+pub fn google_doc_ext(mime: str) -> str {
+    if mime == "application/vnd.google-apps.document" {
+        ".gdoc"
+    } else if mime == "application/vnd.google-apps.spreadsheet" {
+        ".gsheet"
+    } else if mime == "application/vnd.google-apps.presentation" {
+        ".gslides"
+    } else if mime == "application/vnd.google-apps.drawing" {
+        ".gdraw"
+    } else if mime == "application/vnd.google-apps.form" {
+        ".gform"
+    } else {
+        ""
+    }
+}
+
+pub fn is_google_doc_mime(mime: str) -> bool {
+    google_doc_ext(mime).len() > 0u64
+}
+
+pub fn is_shortcut_or_virtual(mime: str) -> bool {
+    mime.starts_with("application/vnd.google-apps.") && mime != DRIVE_FOLDER_MIME
+}
+
+pub fn has_doc_shortcut_ext(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.ends_with(".gdoc")
+        || low.ends_with(".gsheet")
+        || low.ends_with(".gslides")
+        || low.ends_with(".gdraw")
+        || low.ends_with(".gform")
+        || low.ends_with(".gdsheet")
+}
+
+pub fn write_google_doc_shortcut(pair: Pair, rel: str, file_id: str, mime: str) -> bool needs { std.sys.Fs } {
+    let ext = google_doc_ext(mime)
+    if ext.len() == 0u64 || file_id.len() == 0u64 {
+        return false
+    }
+    let full = local_path_for_rel(pair, rel)
+    if !has_doc_shortcut_ext(full) {
+        full.push(ext)
+    }
+    // Preserve existing Insync .gdsheet siblings without overwriting.
+    let (stem, _) = paths.split_ext(full)
+    let insync_sib = stem
+    insync_sib.push(".gdsheet")
+    if std.sys.Fs.exists(insync_sib) ?? false {
+        return false
+    }
+    let body = "{\n\t// WARNING! DO NOT EDIT THIS FILE! ANY CHANGES MADE WILL BE LOST!\n\t\"doc_id\" : \""
+    body.push(file_id)
+    body.push("\",\n\t\"email\" : \"")
+    body.push(pair.email)
+    body.push("\",\n\t\"resource_key\" : \"\",\n\t\"url\" : \"https://docs.google.com/open?id=")
+    body.push(file_id)
+    body.push("\"\n}\n")
+    let prev = std.sys.Fs.read_text(full) ?? ""
+    if prev == body {
+        return false
+    }
+    let _ = try {
+        paths.write_text_atomic(full, body)?
+        true
+    } catch {
+        _ => false,
+    }
+    true
+}
+
+pub fn slug_id(name: str) -> str {
+    let low = std.text.lower(name.trim())
+    let out = ""
+    let last_dash = true
+    let i: u64 = 0u64
+    while i < low.len() {
+        let b = low.byte(i)
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if alnum {
+            out.push_byte(b)
+            last_dash = false
+        } else if !last_dash {
+            out.push_byte(45u8)
+            last_dash = true
+        }
+        i += 1u64
+    }
+    while out.ends_with("-") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    if out.len() == 0u64 { "account" } else { out }
+}
+
+pub fn unique_pair_id(cfg: Config, base: str) -> str {
+    let candidate = base.clone()
+    let n: i64 = 2
+    loop {
+        let remote_name = "gdrive-${candidate}"
+        let clash = false
+        for p in cfg.pairs {
+            if p.id == candidate || p.remote == remote_name {
+                clash = true
+                break
+            }
+        }
+        if !clash {
+            break candidate
+        }
+        candidate = "${base}-"
+        std.text.push_i64(mut candidate, n)
+        n += 1
+        continue
+    }
+}
+
+pub fn paths_overlap(a: str, b: str) -> bool {
+    let ca = a.trim()
+    let cb = b.trim()
+    while ca.len() > 1u64 && ca.ends_with("/") { ca = ca[0..ca.len() - 1u64].clone() }
+    while cb.len() > 1u64 && cb.ends_with("/") { cb = cb[0..cb.len() - 1u64].clone() }
+    if ca == cb {
+        return true
+    }
+    let pa = ca.clone()
+    if !pa.ends_with("/") { pa.push("/") }
+    let pb = cb.clone()
+    if !pb.ends_with("/") { pb.push("/") }
+    cb.starts_with(pa) || ca.starts_with(pb)
+}
+
+pub fn is_drive_abuse_error(msg: str) -> bool {
+    let low = std.text.lower(msg)
+    low.contains("cannotdownloadabusivefile")
+        || low.contains("drive-acknowledge-abuse")
+        || low.contains("identified as malware or spam")
+}
+
+pub fn clean_blocked_path(raw: str) -> str {
+    let clean = paths.clean_rel(raw)
+    if clean.len() == 0u64 || clean.contains("\n") || clean.contains("\r") {
+        return ""
+    }
+    let base = paths.base_name(clean)
+    if base == "copy2to1" || base == "copy1to2" || base == "rclone" || base == "RCLONE_TEST" || base == "." || base == ".." {
+        return ""
+    }
+    clean
+}
+
+pub fn load_blocked(side_key: str) -> Map<str, bool> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, bool> = Map.new()
+    let text = std.sys.Fs.read_text(paths.blocked_file(side_key)) ?? ""
+    for line in text.lines() {
+        let p = clean_blocked_path(line)
+        if p.len() > 0u64 {
+            out.insert(p, true)
+        }
+    }
+    out
+}
+
+pub fn is_blocked_file(side_key: str, rel: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean = clean_blocked_path(rel)
+    if clean.len() == 0u64 {
+        return false
+    }
+    load_blocked(side_key).contains(clean)
+}
+
+pub fn remember_blocked_file(side_key: str, rel: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean = clean_blocked_path(rel)
+    if clean.len() == 0u64 {
+        return false
+    }
+    let cur = load_blocked(side_key)
+    if cur.contains(clean) {
+        return false
+    }
+    cur.insert(clean, true)
+    let list: Vec<str> = []
+    for k in cur.keys_view() {
+        list.push(k.clone())
+    }
+    list.sort()
+    let text = ""
+    for item in list {
+        text.push(item)
+        text.push("\n")
+    }
+    let _ = try {
+        paths.write_text_atomic(paths.blocked_file(side_key), text)?
+        true
+    } catch {
+        _ => false,
+    }
+    true
+}
+
+pub fn pair_filter_names(pair: Pair) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for ex in pair.exclude {
+        if valid_folder_name(ex) && !seen.contains(ex) {
+            seen.insert(ex.clone(), true)
+            out.push(ex.clone())
+        }
+    }
+    for k in pair.folder_locals.keys_view() {
+        if valid_folder_name(k) && !seen.contains(k) {
+            seen.insert(k.clone(), true)
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn write_pair_filters(pair: Pair) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Fs.read_text(paths.filters_file()) ?? DEFAULT_FILTERS
+    let names = pair_filter_names(pair)
+    let out = base
+    if out.len() > 0u64 && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    for name in names {
+        let esc = paths.glob_escape(name)
+        out.push("- /${esc}/**\n")
+        out.push("- /${esc}\n")
+    }
+    paths.write_text_atomic(paths.pair_filters_file(pair.id), out)?
+}
+
+// ---- rclone.conf INI helpers (100% compatible with Go & rclone) ----
+
+pub fn parse_rclone_token(raw: str) -> Option<RcloneToken> {
+    let parsed = try {
+        std.json.Value.parse(raw.trim())?
+    } catch {
+        _ => return .None,
+    }
+    .Some(RcloneToken {
+        access_token: json_str(parsed, "access_token"),
+        token_type: json_str(parsed, "token_type"),
+        refresh_token: json_str(parsed, "refresh_token"),
+        expiry: json_str(parsed, "expiry"),
+    })
+}
+
+pub fn encode_rclone_token(tok: RcloneToken) -> str {
+    let o = std.json.object()
+    o.push("access_token", std.json.Value.Str(tok.access_token.clone()))
+    o.push("token_type", std.json.Value.Str(if tok.token_type.len() > 0u64 { tok.token_type.clone() } else { "Bearer" }))
+    o.push("refresh_token", std.json.Value.Str(tok.refresh_token.clone()))
+    o.push("expiry", std.json.Value.Str(tok.expiry.clone()))
+    o.finish().encode()
+}
+
+pub fn read_rclone_section(conf_path: str, remote_name: str) -> Option<RcloneSection> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(conf_path) ?? ""
+    if text.len() == 0u64 {
+        return .None
+    }
+    let want = "[${remote_name}]"
+    let in_sec = false
+    let found = false
+    let tok = ""
+    let cid = ""
+    let csec = ""
+    for line_v in text.lines() {
+        let line = line_v.trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            if line == want {
+                in_sec = true
+                found = true
+            } else {
+                in_sec = false
+            }
+            continue
+        }
+        if !in_sec || line.len() == 0u64 || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        let eq = try {
+            line.find("=")?
+        } catch {
+            std.NotFound => continue,
+        }
+        let k = line[0..eq].trim()
+        let v = line[eq + 1u64..line.len()].trim()
+        if k == "token" {
+            tok = v
+        } else if k == "client_id" {
+            cid = v
+        } else if k == "client_secret" {
+            csec = v
+        }
+    }
+    if !found {
+        .None
+    } else {
+        .Some(RcloneSection { token_json: tok, client_id: cid, client_secret: csec })
+    }
+}
+
+pub fn write_rclone_token(conf_path: str, remote_name: str, token_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(conf_path) ?? ""
+    let want = "[${remote_name}]"
+    let in_sec = false
+    let replaced = false
+    let found_sec = false
+    let lines: Vec<str> = []
+    for raw_v in text.lines() {
+        let line = raw_v.trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            if in_sec && !replaced {
+                lines.push("token = ${token_json}")
+                replaced = true
+            }
+            if line == want {
+                in_sec = true
+                found_sec = true
+            } else {
+                in_sec = false
+            }
+            lines.push(raw_v.clone())
+            continue
+        }
+        if in_sec {
+            let eq = try {
+                line.find("=")?
+            } catch {
+                std.NotFound => 0u64,
+            }
+            if eq > 0u64 && line[0..eq].trim() == "token" {
+                lines.push("token = ${token_json}")
+                replaced = true
+                continue
+            }
+        }
+        lines.push(raw_v.clone())
+    }
+    if in_sec && !replaced {
+        lines.push("token = ${token_json}")
+        replaced = true
+    }
+    if !found_sec {
+        if lines.len() > 0u64 {
+            lines.push("")
+        }
+        lines.push(want)
+        lines.push("type = drive")
+        lines.push("token = ${token_json}")
+    }
+    let out = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    paths.write_text_atomic(conf_path, out)?
+}
+
+pub fn list_rclone_remotes(conf_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read_text(conf_path) ?? ""
+    for line_v in text.lines() {
+        let line = line_v.trim()
+        if line.len() > 2u64 && line.starts_with("[") && line.ends_with("]") {
+            out.push(line[1..line.len() - 1u64].clone())
+        }
+    }
+    out
+}
+
+pub fn remote_ready(pair: Pair) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match read_rclone_section(paths.rclone_config_file(), pair.remote) {
+        .Some(sec) => sec.token_json.len() > 0u64,
+        .None => false,
+    }
+}

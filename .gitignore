@@ -1,4 +1,6 @@
 bin/evosync
+.blood/
+.build/
 *.qmlc
 *.jsc
 config.json
