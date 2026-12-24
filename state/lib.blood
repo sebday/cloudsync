@@ -256,6 +256,43 @@ pub fn load_drive_item_by_rel(pair_id: str, rel_path: str) -> Option<DriveItem> 
     }
 }
 
+/// Returns top-level Drive folder names directly from `drive.db` (`idx_items_parent`),
+/// or `.None` if this pair has not been initialized in SQLite yet.
+pub fn list_drive_root_folders(pair_id: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let prow = db.query_params("SELECT root_id FROM pairs WHERE pair_id = ?", [bsqlite.OwnedVal.text(pair_id.clone())])?
+    if prow.len() == 0u64 {
+        return .None
+    }
+    let root_id = match prow.get(0u64) {
+        .Some(r) => val_text(r, 0u64),
+        .None => "",
+    }
+    if root_id.len() == 0u64 {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT name FROM items WHERE pair_id = ? AND parent_id = ? AND is_dir = 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(root_id)],
+    )?
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match rows.get(i) {
+            .Some(r) => {
+                let n = val_text(r, 0u64)
+                if n.len() > 0u64 {
+                    out.push(n)
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
 pub fn load_drive_dir_id_by_rel(pair_id: str, rel_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let db = open_drive_db()?
     defer bsqlite.Database.close(move db)

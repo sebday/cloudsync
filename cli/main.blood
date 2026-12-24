@@ -696,31 +696,58 @@ priv fn list_root_folders(cfg: config.Config, pair: config.Pair) -> Vec<std.json
             }
         }
     }
-    // Remote root folders via native Drive v3 API
-    if config.remote_ready(pair) {
-        let client = try {
-            drive.DriveClient.open(pair, cfg)?
-        } catch {
-            e => fail sync.SyncError.msg(e.message),
-        }
-        defer drive.DriveClient.close(move client)
-        let root_id = try {
-            client.get_root_id()?
-        } catch {
-            e => fail sync.SyncError.msg("get_root_id: ${e.message}"),
-        }
-        let rnames = try {
-            client.list_root_folders(root_id)?
-        } catch {
-            e => fail sync.SyncError.msg("list_root_folders: ${e.message}"),
-        }
-        for rn in rnames {
-            let clean = rn.trim()
-            if clean.len() == 0u64 || clean.starts_with(".") {
-                continue
-            }
+    // Excluded folders are always shown so the user can toggle them back on instantly.
+    for ex in pair.exclude {
+        let clean = ex.trim()
+        if clean.len() > 0u64 && !clean.starts_with(".") {
             has_remote.insert(clean.clone(), true)
             all_names.insert(clean.clone(), true)
+        }
+    }
+    // Remote root folders: instant indexed SQLite lookup when bootstrapped; live Drive v3 fallback otherwise.
+    if config.remote_ready(pair) {
+        let cached_opt = try {
+            state.list_drive_root_folders(pair.id)?
+        } catch {
+            _ => Option<Vec<str>>.None,
+        }
+        match cached_opt {
+            .Some(rnames) => {
+                for rn in rnames {
+                    let clean = rn.trim()
+                    if clean.len() == 0u64 || clean.starts_with(".") {
+                        continue
+                    }
+                    has_remote.insert(clean.clone(), true)
+                    all_names.insert(clean.clone(), true)
+                }
+            },
+            .None => {
+                let client = try {
+                    drive.DriveClient.open(pair, cfg)?
+                } catch {
+                    e => fail sync.SyncError.msg(e.message),
+                }
+                defer drive.DriveClient.close(move client)
+                let root_id = try {
+                    client.get_root_id()?
+                } catch {
+                    e => fail sync.SyncError.msg("get_root_id: ${e.message}"),
+                }
+                let rnames = try {
+                    client.list_root_folders(root_id)?
+                } catch {
+                    e => fail sync.SyncError.msg("list_root_folders: ${e.message}"),
+                }
+                for rn in rnames {
+                    let clean = rn.trim()
+                    if clean.len() == 0u64 || clean.starts_with(".") {
+                        continue
+                    }
+                    has_remote.insert(clean.clone(), true)
+                    all_names.insert(clean.clone(), true)
+                }
+            },
         }
     }
     let sorted: Vec<str> = []
