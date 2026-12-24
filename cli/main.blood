@@ -1022,7 +1022,7 @@ priv fn select_pairs(cfg: config.Config, pair_id: str) -> Option<Vec<config.Pair
     }
 }
 
-priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> bool needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> bool needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let client = try {
         drive.DriveClient.open(pair, cfg)?
     } catch {
@@ -1038,6 +1038,7 @@ priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> b
         concurrency: sync.DEFAULT_CONCURRENCY,
         max_deletes: sync.DEFAULT_MAX_DELETES,
         hostname: paths.hostname(),
+        dirty_rels: [],
     }
     let stats = try {
         sync.sync_drive_pair(client, cfg, pair, opts, false)?
@@ -1060,7 +1061,7 @@ priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> b
     true
 }
 
-priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if paths.daemon_running() || paths.bisync_running() {
         print_err("stop EvoSync sync before a dry-run")
         return 1u8
@@ -1095,7 +1096,7 @@ priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.
     code
 }
 
-priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if paths.daemon_running() {
         print_err("stop the EvoSync daemon before bootstrap")
         return 1u8
@@ -1138,7 +1139,7 @@ priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, st
     0u8
 }
 
-priv fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if paths.daemon_running() || paths.bisync_running() {
         print_err("stop EvoSync sync before a manual sync")
         return 1u8
@@ -1274,6 +1275,35 @@ priv fn wait_or_wake(
     }
 }
 
+priv linear struct CachedClient {
+    pair_id: str,
+    cache_key: str,
+    client: drive.DriveClient,
+}
+
+priv fn get_cached_client(
+    mut cache: Vec<CachedClient>,
+    cfg: config.Config,
+    pair: config.Pair,
+) -> drive.DriveClient needs { std.sys.Env, std.sys.Fs } fails { drive.DriveError } {
+    let key = "${pair.remote}|${cfg.client_id}|${cfg.client_secret}"
+    let i: u64 = 0u64
+    while i < cache.len() {
+        if cache[i].pair_id == pair.id && cache[i].cache_key == key {
+            return drive.DriveClient.share(cache[i].client)
+        }
+        i += 1u64
+    }
+    let fresh = drive.DriveClient.open(pair, cfg)?
+    let handle = drive.DriveClient.share(fresh)
+    cache.push(CachedClient {
+        pair_id: pair.id.clone(),
+        cache_key: key,
+        client: move fresh,
+    })
+    handle
+}
+
 priv fn run_daemon_inner() -> u8 needs {
     http.Client,
     std.Log,
@@ -1309,16 +1339,18 @@ priv fn run_daemon_inner() -> u8 needs {
         },
     }
 
-    log_info("evosync blood daemon started (pid=${std.sys.Process.pid()})")
+    std.Log.info("evosync blood daemon started", [std.log.Field.Uint("pid", std.sys.Process.pid().to_u64())])
     let init_cfg = try { config.ensure_config()? } catch { _ => config.default_config() }
     state.save_status(state.collect_status(init_cfg, false, [], [], true))
 
     let last_totals_ns: u64 = 0u64
     let last_full_scan: Map<str, u64> = Map.new()
+    let client_cache: Vec<CachedClient> = []
     let host = paths.hostname()
+    let stop_requested = false
 
     loop {
-        if sig_triggered(sig) {
+        if stop_requested || sig_triggered(sig) {
             break
         }
         let cfg_opt = try {
@@ -1364,7 +1396,7 @@ priv fn run_daemon_inner() -> u8 needs {
             },
             .None => {
                 w_opt = .None
-                (Map.new<str, bool>(), false)
+                (Map.new<str, watcher.DirtyBatch>(), false)
             },
         }
 
@@ -1377,7 +1409,11 @@ priv fn run_daemon_inner() -> u8 needs {
             if eng != "drive" {
                 all_drive = false
             }
-            if sig_triggered(sig) || state.is_paused() {
+            if sig_triggered(sig) {
+                stop_requested = true
+                break
+            }
+            if state.is_paused() {
                 break
             }
             if !config.remote_ready(pair) {
@@ -1394,18 +1430,40 @@ priv fn run_daemon_inner() -> u8 needs {
             }
 
             let now_m = paths.mono_ns()
-            let remote_only = if eng == "drive" && has_watcher {
+            let dirty_rels: Vec<str> = []
+            let remote_only = false
+            let is_full_scan = false
+            if eng == "drive" && has_watcher {
                 let last_fs = match last_full_scan.get_view(pair.id) {
                     .Some(ts) => ts.to_owned(),
                     .None => 0u64,
                 }
-                let needs_full = dirty_pairs.contains(pair.id) || last_fs == 0u64 || (now_m - last_fs) >= DRIVE_FULL_SCAN_NS.to_u64()
-                !needs_full
+                let due_full = last_fs == 0u64 || (now_m - last_fs) >= DRIVE_FULL_SCAN_NS.to_u64()
+                match dirty_pairs.get_view(pair.id) {
+                    .Some(batch) => {
+                        if due_full || batch.full || batch.rels.len() == 0u64 {
+                            is_full_scan = true
+                        } else {
+                            let ri: u64 = 0u64
+                            while ri < batch.rels.len() {
+                                dirty_rels.push(batch.rels[ri].clone())
+                                ri += 1u64
+                            }
+                        }
+                    },
+                    .None => {
+                        if due_full {
+                            is_full_scan = true
+                        } else {
+                            remote_only = true
+                        }
+                    },
+                }
             } else {
-                false
+                is_full_scan = true
             }
 
-            if !remote_only {
+            if is_full_scan {
                 state.save_status(state.collect_status(cfg, true, [], errors, true))
             }
 
@@ -1420,12 +1478,12 @@ priv fn run_daemon_inner() -> u8 needs {
             }
 
             let c_opt = try {
-                Option.Some(drive.DriveClient.open(pair, cfg)?)
+                Option.Some(get_cached_client(mut client_cache, cfg, pair)?)
             } catch {
                 e => {
                     let emsg = "${pair.id}: ${e.message}"
                     errors.push(emsg.clone())
-                    log_err(emsg)
+                    std.Log.error("drive client open failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
                     Option<drive.DriveClient>.None
                 },
             }
@@ -1438,6 +1496,7 @@ priv fn run_daemon_inner() -> u8 needs {
                         concurrency: sync.DEFAULT_CONCURRENCY,
                         max_deletes: sync.DEFAULT_MAX_DELETES,
                         hostname: host.clone(),
+                        dirty_rels: dirty_rels,
                     }
                     let sync_res = try {
                         Option.Some(sync.sync_drive_pair(client, cfg, pair, opts, true)?)
@@ -1445,19 +1504,23 @@ priv fn run_daemon_inner() -> u8 needs {
                         e => {
                             let emsg = "${pair.id}: ${e.message}"
                             errors.push(emsg.clone())
-                            log_err(emsg)
+                            std.Log.error("drive sync failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
                             Option<sync.SyncStats>.None
                         },
                     }
                     drive.DriveClient.close(move client)
                     match sync_res {
                         .Some(st) => {
-                            if !remote_only {
+                            if is_full_scan {
                                 last_full_scan.insert(pair.id.clone(), paths.mono_ns())
                             }
                             for ev in st.events {
                                 if ev.action != "adopt" {
-                                    log_info("drive[${pair.id}] ${ev.action} ${ev.rel}")
+                                    std.Log.info("drive event", [
+                                        std.log.Field.Str("pair", pair.id),
+                                        std.log.Field.Str("action", ev.action),
+                                        std.log.Field.Str("rel", ev.rel),
+                                    ])
                                     state.record_drive_event(pair.id, ev.action, ev.rel, ev.file_id)
                                     if ev.action == "download" || ev.action == "upload" || ev.action == "conflict" {
                                         let prov = if pair.provider.len() > 0u64 { pair.provider.clone() } else { "Google Drive" }
@@ -1468,7 +1531,15 @@ priv fn run_daemon_inner() -> u8 needs {
                             let total_ops = st.adopted + st.downloaded + st.uploaded + st.moved + st.trashed + st.conflicts
                             if total_ops > 0 {
                                 any_changed = true
-                                log_info("drive[${pair.id}] done: adopted=${st.adopted} down=${st.downloaded} up=${st.uploaded} moved=${st.moved} trashed=${st.trashed} conflicts=${st.conflicts}")
+                                std.Log.info("drive sync done", [
+                                    std.log.Field.Str("pair", pair.id),
+                                    std.log.Field.Int("adopted", st.adopted),
+                                    std.log.Field.Int("down", st.downloaded),
+                                    std.log.Field.Int("up", st.uploaded),
+                                    std.log.Field.Int("moved", st.moved),
+                                    std.log.Field.Int("trashed", st.trashed),
+                                    std.log.Field.Int("conflicts", st.conflicts),
+                                ])
                             }
                         },
                         .None => {},
@@ -1486,6 +1557,10 @@ priv fn run_daemon_inner() -> u8 needs {
                 },
                 .None => { w_opt = .None },
             }
+        }
+
+        if stop_requested || sig_triggered(sig) {
+            break
         }
 
         let now_t = paths.mono_ns()
@@ -1511,6 +1586,10 @@ priv fn run_daemon_inner() -> u8 needs {
     }
 
     log_info("evosync blood daemon stopping cleanly")
+    std.Vec.drain_with(move client_cache, { move cc =>
+        let CachedClient { pair_id: _, cache_key: _, client } = move cc
+        drive.DriveClient.close(move client)
+    })
     match move w_opt {
         .Some(w) => watcher.DriveWatcher.close(move w),
         .None => {},

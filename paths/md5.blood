@@ -120,8 +120,7 @@ pub fn Md5Hasher.update(mut h: Md5Hasher, data: [u8]) {
             pos += 1u64
         }
         if h.buf.len() == 64u64 {
-            let blk = h.buf.clone()
-            h.buf.clear()
+            let blk = std.mem.take(mut h.buf)
             h.compress(blk, 0u64)
         }
     }
@@ -199,14 +198,20 @@ pub fn sha256_hex(data: [u8]) -> str {
     hex_lower(digest)
 }
 
+priv fn hex_nibble(n: u64) -> u8 {
+    let v = (n & 0xfu64).to_u8()
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
 pub fn hex_lower(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
     let out = ""
     let i: u64 = 0u64
     while i < bytes.len {
         let b = bytes[i].to_u64()
-        out.push_byte(digits.byte((b >> 4u64) & 0xfu64))
-        out.push_byte(digits.byte(b & 0xfu64))
+        let hi = hex_nibble(b >> 4u64)
+        let lo = hex_nibble(b)
+        if hi < 128u8 { out.push_byte(hi) }
+        if lo < 128u8 { out.push_byte(lo) }
         i += 1u64
     }
     out

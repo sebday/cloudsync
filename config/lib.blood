@@ -515,8 +515,7 @@ pub fn slug_id(name: str) -> str {
     let i: u64 = 0u64
     while i < low.len() {
         let b = low.byte(i)
-        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
-        if alnum {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
             out.push_byte(b)
             last_dash = false
         } else if !last_dash {
@@ -536,12 +535,12 @@ pub fn unique_pair_id(cfg: Config, base: str) -> str {
     let n: i64 = 2
     loop {
         let remote_name = "gdrive-${candidate}"
-        let clash = false
-        for p in cfg.pairs {
+        let clash = for p in cfg.pairs {
             if p.id == candidate || p.remote == remote_name {
-                clash = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !clash {
             break candidate

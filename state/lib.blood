@@ -27,7 +27,8 @@ pub struct DriveState {
     pub change_token: str,
     pub items: Map<str, DriveItem>,
     pub has_snapshot: bool,
-    pub loaded: Map<str, DriveItem>,
+    pub dirty_ids: Map<str, bool>,
+    pub deleted_ids: Map<str, bool>,
 }
 
 pub struct RecentItem {
@@ -71,7 +72,24 @@ pub fn DriveState.empty(pair_id: str) -> DriveState {
         change_token: "",
         items: Map.new(),
         has_snapshot: false,
-        loaded: Map.new(),
+        dirty_ids: Map.new(),
+        deleted_ids: Map.new(),
+    }
+}
+
+pub fn DriveState.put(mut st: DriveState, id: str, item: DriveItem) {
+    let _ = st.deleted_ids.remove(id)
+    st.dirty_ids.insert(id.clone(), true)
+    st.items.insert(id.clone(), item.clone())
+}
+
+pub fn DriveState.remove_item(mut st: DriveState, id: str) {
+    let _ = st.dirty_ids.remove(id)
+    if st.items.contains(id) {
+        let _ = st.items.remove(id)
+        if st.has_snapshot {
+            st.deleted_ids.insert(id.clone(), true)
+        }
     }
 }
 
@@ -185,6 +203,93 @@ pub fn update_drive_change_token(pair_id: str, new_token: str) needs { std.sys.E
     )?
 }
 
+priv fn parse_item_row(r: view bsqlite.OutRow) -> DriveItem {
+    let raw_ino = val_i64(r, 13u64)
+    DriveItem {
+        id: val_text(r, 0u64),
+        parent_id: val_text(r, 1u64),
+        name: val_text(r, 2u64),
+        rel_path: val_text(r, 3u64),
+        is_dir: val_i64(r, 4u64) != 0,
+        mime_type: val_text(r, 5u64),
+        remote_version: val_i64(r, 6u64),
+        head_rev_id: val_text(r, 7u64),
+        remote_md5: val_text(r, 8u64),
+        remote_size: val_i64(r, 9u64),
+        remote_mod_ns: val_i64(r, 10u64),
+        local_size: val_i64(r, 11u64),
+        local_mod_ns: val_i64(r, 12u64),
+        local_inode: if raw_ino > 0 { raw_ino.to_u64() } else { 0u64 },
+        synced_at: val_i64(r, 14u64),
+    }
+}
+
+pub fn load_drive_item_by_id(pair_id: str, id: str) -> Option<DriveItem> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT id, parent_id, name, rel_path, is_dir, mime_type, remote_version, head_rev_id, remote_md5, remote_size, remote_mod_ns, local_size, local_mod_ns, local_inode, synced_at FROM items WHERE pair_id = ? AND id = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(id)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(parse_item_row(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_drive_item_by_rel(pair_id: str, rel_path: str) -> Option<DriveItem> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT id, parent_id, name, rel_path, is_dir, mime_type, remote_version, head_rev_id, remote_md5, remote_size, remote_mod_ns, local_size, local_mod_ns, local_inode, synced_at FROM items WHERE pair_id = ? AND rel_path = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(rel_path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(parse_item_row(r)),
+        .None => .None,
+    }
+}
+
+pub fn load_drive_dir_id_by_rel(pair_id: str, rel_path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT id FROM items WHERE pair_id = ? AND rel_path = ? AND is_dir = 1 LIMIT 1",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(rel_path)],
+    )?
+    if rows.len() == 0u64 {
+        return .None
+    }
+    match rows.get(0u64) {
+        .Some(r) => .Some(val_text(r, 0u64)),
+        .None => .None,
+    }
+}
+
+pub fn upsert_drive_item_single(pair_id: str, it: DriveItem) needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let pid = pair_id.clone()
+    db.transaction_immediate({ mut tx =>
+        upsert_item_sql(mut tx, pid.clone(), it.clone())?
+    })?
+}
+
+pub fn delete_drive_item_single(pair_id: str, id: str) needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_drive_db()?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "DELETE FROM items WHERE pair_id = ? AND id = ?",
+        [bsqlite.OwnedVal.text(pair_id), bsqlite.OwnedVal.text(id)],
+    )?
+}
+
 pub fn load_drive_state(pair_id: str) -> DriveState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, std.sys.IoError } {
     let st = DriveState.empty(pair_id.clone())
     let db = open_drive_db()?
@@ -208,26 +313,8 @@ pub fn load_drive_state(pair_id: str) -> DriveState needs { std.sys.Env, std.sys
     while i < rows.len() {
         match rows.get(i) {
             .Some(r) => {
-                let raw_ino = val_i64(r, 13u64)
-                let it = DriveItem {
-                    id: val_text(r, 0u64),
-                    parent_id: val_text(r, 1u64),
-                    name: val_text(r, 2u64),
-                    rel_path: val_text(r, 3u64),
-                    is_dir: val_i64(r, 4u64) != 0,
-                    mime_type: val_text(r, 5u64),
-                    remote_version: val_i64(r, 6u64),
-                    head_rev_id: val_text(r, 7u64),
-                    remote_md5: val_text(r, 8u64),
-                    remote_size: val_i64(r, 9u64),
-                    remote_mod_ns: val_i64(r, 10u64),
-                    local_size: val_i64(r, 11u64),
-                    local_mod_ns: val_i64(r, 12u64),
-                    local_inode: if raw_ino > 0 { raw_ino.to_u64() } else { 0u64 },
-                    synced_at: val_i64(r, 14u64),
-                }
-                st.items.insert(it.id.clone(), it.clone())
-                st.loaded.insert(it.id.clone(), it)
+                let it = parse_item_row(r)
+                st.items.insert(it.id.clone(), it)
             },
             .None => {},
         }
@@ -264,40 +351,22 @@ pub fn save_drive_state(mut st: DriveState) needs { std.sys.Env, std.sys.Fs, std
                 }
             }
         } else {
-            // Delete items removed since last save.
-            for old_k in st.loaded.keys_view() {
-                if !st.items.contains(old_k) {
-                    let _ = tx.exec_params(
-                        "DELETE FROM items WHERE pair_id = ? AND id = ?",
-                        [bsqlite.OwnedVal.text(pid.clone()), bsqlite.OwnedVal.text(old_k.clone())],
-                    )?
-                }
+            for del_k in st.deleted_ids.keys_view() {
+                let _ = tx.exec_params(
+                    "DELETE FROM items WHERE pair_id = ? AND id = ?",
+                    [bsqlite.OwnedVal.text(pid.clone()), bsqlite.OwnedVal.text(del_k.clone())],
+                )?
             }
-            // Upsert only new or modified items.
-            for k in st.items.keys_view() {
-                match st.items.get_view(k) {
-                    .Some(cur) => {
-                        let dirty = match st.loaded.get_view(k) {
-                            .Some(prev) => prev.clone() != cur.clone(),
-                            .None => true,
-                        }
-                        if dirty {
-                            upsert_item_sql(mut tx, pid.clone(), cur.clone())?
-                        }
-                    },
+            for dirty_k in st.dirty_ids.keys_view() {
+                match st.items.get_view(dirty_k) {
+                    .Some(cur) => upsert_item_sql(mut tx, pid.clone(), cur.clone())?,
                     .None => {},
                 }
             }
         }
     })?
-    let snap: Map<str, DriveItem> = Map.new()
-    for k in st.items.keys_view() {
-        match st.items.get_view(k) {
-            .Some(it) => snap.insert(k.clone(), it.to_owned()),
-            .None => {},
-        }
-    }
-    st.loaded = snap
+    st.dirty_ids = Map.new()
+    st.deleted_ids = Map.new()
     st.has_snapshot = true
 }
 

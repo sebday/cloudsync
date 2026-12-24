@@ -347,13 +347,21 @@ pub fn contains_ascii_ci(hay: str, needle: str) -> bool {
 pub fn glob_escape(name: str) -> str {
     let out = ""
     let i: u64 = 0u64
+    let start: u64 = 0u64
     while i < name.len() {
         let b = name.byte(i)
         if b == 92u8 || b == 42u8 || b == 63u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 {
+            if i > start {
+                out.push(name[start..i])
+            }
             out.push_byte(92u8)
+            out.push_byte(b)
+            start = i + 1u64
         }
-        out.push_byte(b)
         i += 1u64
+    }
+    if start < name.len() {
+        out.push(name[start..name.len()])
     }
     out
 }
@@ -392,7 +400,7 @@ pub fn parse_rfc3339_ns(raw: str) -> i64 {
     try {
         std.time.parse_rfc3339(s)?.ns
     } catch {
-        _ => 0,
+        std.Malformed { .. } => 0,
     }
 }
 
@@ -424,7 +432,7 @@ pub fn proc_cmdline(pid: i64) -> str needs { std.sys.Fs } {
     let raw = try {
         std.sys.Fs.read(p)?
     } catch {
-        _ => return "",
+        std.sys.IoError { .. } => return "",
     }
     let out = ""
     let i: u64 = 0u64
@@ -432,7 +440,7 @@ pub fn proc_cmdline(pid: i64) -> str needs { std.sys.Fs } {
         let b = raw[i]
         if b == 0u8 {
             out.push_byte(32u8)
-        } else {
+        } else if b < 128u8 {
             out.push_byte(b)
         }
         i += 1u64
@@ -448,7 +456,8 @@ pub fn daemon_running() -> bool needs { std.sys.Env, std.sys.Fs } {
     let pid = try {
         std.num.parse_i64(raw)?
     } catch {
-        _ => return false,
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
     }
     if pid <= 0 {
         return false
@@ -465,7 +474,8 @@ pub fn daemon_pid() -> i64 needs { std.sys.Env, std.sys.Fs } {
     try {
         std.num.parse_i64(raw)?
     } catch {
-        _ => 0,
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
     }
 }
 
@@ -474,7 +484,7 @@ pub fn bisync_running() -> bool needs { std.sys.Env, std.sys.Fs } {
     let entries = try {
         std.sys.Fs.list("/proc")?
     } catch {
-        _ => return false,
+        std.sys.IoError { .. } => return false,
     }
     for e in entries {
         if !(e.kind is .Dir) || e.name.len() == 0u64 {
@@ -487,7 +497,8 @@ pub fn bisync_running() -> bool needs { std.sys.Env, std.sys.Fs } {
         let pid = try {
             std.num.parse_i64(e.name)?
         } catch {
-            _ => continue,
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
         }
         let cmd = proc_cmdline(pid)
         if cmd.contains("rclone") && cmd.contains(" bisync ") && cmd.contains(rconf) {
@@ -497,35 +508,22 @@ pub fn bisync_running() -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-pub fn set_file_mtime_ns(path: str, mod_ns: i64) needs { std.sys.Process } {
+pub fn set_file_mtime_ns(path: str, mod_ns: i64) needs { std.os.Libc } {
     if mod_ns <= 0 {
         return
     }
     let sec = mod_ns / 1000000000
     let rem = mod_ns % 1000000000
     let nsec = if rem < 0 { 0 } else { rem }
-    let stamp = "@"
-    std.text.push_i64(mut stamp, sec)
-    stamp.push(".")
-    let ns_s = ""
-    std.text.push_i64(mut ns_s, nsec)
-    while ns_s.len() < 9u64 {
-        let z = "0"
-        z.push(ns_s)
-        ns_s = z
+    let times = std.os.FileTimes {
+        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
+        modified: std.os.Timespec { sec: sec, nsec: nsec },
     }
-    stamp.push(ns_s)
-    let cmd = std.sys.command("touch")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "-d")
-    std.sys.arg(mut cmd, stamp)
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, path)
     let _ = try {
-        let _ = std.sys.Process.run_status(cmd)?
+        std.os.utimens(path, times, 0i32)?
         true
     } catch {
-        _ => false,
+        std.os.Errno { .. } => false,
     }
 }
 
@@ -537,6 +535,6 @@ pub fn send_term(pid: i64) -> bool needs { std.sys.Process } {
         std.sys.Process.kill(pid.to_u64(), 15)?
         true
     } catch {
-        _ => false,
+        std.os.Errno { .. } => false,
     }
 }

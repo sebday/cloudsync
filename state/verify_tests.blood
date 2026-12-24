@@ -55,9 +55,9 @@ test "drive.db delta-save, totals, reset, and events ring cap" {
                 },
                 .None => assert false,
             }
-            // Delta update: delete f1, add f2
-            let _ = reloaded.items.remove("f1")
-            reloaded.items.insert("f2", DriveItem {
+            // Delta update: delete f1, add f2 via single-copy delta helpers
+            reloaded.remove_item("f1")
+            reloaded.put("f2", DriveItem {
                 id: "f2",
                 parent_id: "d1",
                 name: "b.bin",
@@ -78,6 +78,14 @@ test "drive.db delta-save, totals, reset, and events ring cap" {
             let reloaded2 = load_drive_state("home")?
             assert !reloaded2.items.contains("f1")
             assert reloaded2.items.contains("f2")
+            match load_drive_item_by_rel("home", "Docs/b.bin")? {
+                .Some(it) => assert it.id == "f2" && it.remote_size == 512,
+                .None => assert false,
+            }
+            match load_drive_dir_id_by_rel("home", "Docs")? {
+                .Some(did) => assert did == "d1",
+                .None => assert false,
+            }
             match drive_pair_totals("home") {
                 .Some((files, bytes)) => {
                     assert files == 1

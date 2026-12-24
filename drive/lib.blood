@@ -734,6 +734,8 @@ pub fn DriveClient.download_to_tmp(
 }
 
 /// Resumable 8 MiB chunked upload for both new files (`is_update = false`) and updates (`is_update = true`).
+/// Files `<= 8 MiB` are snapshotted into memory before session init so a concurrent local edit
+/// can never cause a `Content-Range` / `X-Upload-Content-Length` mismatch (TOCTOU 400).
 pub fn DriveClient.upload_resumable(
     c: DriveClient,
     is_update: bool,
@@ -747,9 +749,20 @@ pub fn DriveClient.upload_resumable(
     let st = try {
         std.sys.Fs.stat(local_path)?
     } catch {
-        _ => fail DriveError.msg(0, "stat failed on ${local_path}"),
+        std.sys.IoError { .. } => fail DriveError.msg(0, "stat failed on ${local_path}"),
     }
     let total_u64 = st.len
+    let inline_buf: Vec<u8> = []
+    let use_inline = false
+    if total_u64 <= UPLOAD_CHUNK_BYTES {
+        inline_buf = try {
+            std.sys.Fs.read(local_path)?
+        } catch {
+            std.sys.IoError { .. } => fail DriveError.msg(0, "read failed on ${local_path}"),
+        }
+        total_u64 = inline_buf.len()
+        use_inline = true
+    }
     let total_i64 = total_u64.to_i64()
     let meta = std.json.object()
     if !is_update {
@@ -793,7 +806,7 @@ pub fn DriveClient.upload_resumable(
         let res = try {
             Option.Some(http.Client.execute(req)?)
         } catch {
-            _ => Option<http.ClientResponse>.None,
+            _err => Option<http.ClientResponse>.None,
         }
         match res {
             .None => {
@@ -834,7 +847,7 @@ pub fn DriveClient.upload_resumable(
         let resp = try {
             http.Client.execute(req)?
         } catch {
-            _ => fail DriveError.msg(0, "0-byte upload PUT failed"),
+            _err => fail DriveError.msg(0, "0-byte upload PUT failed"),
         }
         let text = body_str(resp.body)
         if resp.status < 200u16 || resp.status >= 300u16 {
@@ -843,14 +856,39 @@ pub fn DriveClient.upload_resumable(
         let parsed = try {
             std.json.Value.parse(text)?
         } catch {
-            _ => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+            std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
         }
         return parse_drive_file(parsed)
+    }
+    // Single-shot upload from the pre-read snapshot for files <= 8 MiB (zero TOCTOU).
+    if use_inline {
+        let range = "bytes 0-"
+        std.text.push_i64(mut range, total_i64 - 1)
+        range.push("/")
+        std.text.push_i64(mut range, total_i64)
+        let tok = c.ensure_access_token(false)?
+        let req = build_req(http.Method.Put, session_url, tok, "", "Content-Range", range, move inline_buf, true)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _err => fail DriveError.msg(0, "inline upload PUT failed"),
+        }
+        on_progress(total_i64, total_i64)
+        let text = body_str(resp.body)
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let parsed = try {
+                std.json.Value.parse(text)?
+            } catch {
+                std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+            }
+            return parse_drive_file(parsed)
+        }
+        fail DriveError.msg(resp.status.to_i64(), "upload inline ${resp.status}: ${text}")
     }
     let fd = try {
         std.sys.Fs.open(local_path, .Read)?
     } catch {
-        _ => fail DriveError.msg(0, "cannot open ${local_path} for upload"),
+        std.sys.IoError { .. } => fail DriveError.msg(0, "cannot open ${local_path} for upload"),
     }
     defer std.sys.Fs.close_quiet(move fd)
     let offset: u64 = 0u64
@@ -862,7 +900,7 @@ pub fn DriveClient.upload_resumable(
         let n = try {
             std.sys.Fs.read_at(fd, offset, want, mut buf)?
         } catch {
-            _ => fail DriveError.msg(0, "read_at failed on ${local_path}"),
+            std.sys.IoError { .. } => fail DriveError.msg(0, "read_at failed on ${local_path}"),
         }
         if n == 0u64 {
             fail DriveError.msg(0, "unexpected EOF while uploading ${local_path}")
@@ -885,7 +923,7 @@ pub fn DriveClient.upload_resumable(
         let resp = try {
             http.Client.execute(req)?
         } catch {
-            _ => fail DriveError.msg(0, "upload chunk PUT failed at offset ${offset}"),
+            _err => fail DriveError.msg(0, "upload chunk PUT failed at offset ${offset}"),
         }
         offset += n
         on_progress(offset.to_i64(), total_i64)
@@ -900,7 +938,7 @@ pub fn DriveClient.upload_resumable(
             let parsed = try {
                 std.json.Value.parse(text)?
             } catch {
-                _ => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
             }
             return parse_drive_file(parsed)
         }

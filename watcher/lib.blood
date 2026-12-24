@@ -1,12 +1,19 @@
 namespace watcher
 
 pub const WATCH_DEBOUNCE_MS: i64 = 1500
+pub const MAX_TARGETED_RELS: u64 = 64u64
+
+pub struct DirtyBatch {
+    pub full: bool,
+    pub rels: Vec<str>,
+}
 
 pub linear struct DriveWatcher {
     inner: watch.Watch,
     pairs: Vec<config.Pair>,
     attached: Map<str, bool>,
-    dirty: Map<str, bool>,
+    dirty_full: Map<str, bool>,
+    dirty_rels: Map<str, Map<str, bool>>,
     suppress_until_ns: Map<str, i64>,
     debounce_due_ns: i64,
 }
@@ -37,14 +44,15 @@ pub fn DriveWatcher.open() -> DriveWatcher needs { std.sys.Fs } fails { std.sys.
         inner: move w,
         pairs: [],
         attached: Map.new(),
-        dirty: Map.new(),
+        dirty_full: Map.new(),
+        dirty_rels: Map.new(),
         suppress_until_ns: Map.new(),
         debounce_due_ns: 0,
     }
 }
 
 pub fn DriveWatcher.close(move w: DriveWatcher) needs { std.sys.Fs } {
-    let DriveWatcher { inner, pairs: _, attached: _, dirty: _, suppress_until_ns: _, debounce_due_ns: _ } = move w
+    let DriveWatcher { inner, pairs: _, attached: _, dirty_full: _, dirty_rels: _, suppress_until_ns: _, debounce_due_ns: _ } = move w
     watch.Watch.close(move inner)
 }
 
@@ -78,33 +86,56 @@ pub fn DriveWatcher.suppress_for_ms(mut w: DriveWatcher, pair_id: str, ms: i64) 
     w.suppress_until_ns.insert(pair_id.clone(), until)
 }
 
-pub fn DriveWatcher.take_dirty(mut w: DriveWatcher) -> Map<str, bool> {
-    let out: Map<str, bool> = Map.new()
-    for k in w.dirty.keys_view() {
-        out.insert(k.clone(), true)
+pub fn DriveWatcher.take_dirty(mut w: DriveWatcher) -> Map<str, DirtyBatch> {
+    let out: Map<str, DirtyBatch> = Map.new()
+    for pid in w.dirty_full.keys_view() {
+        out.insert(pid.clone(), DirtyBatch { full: true, rels: [] })
     }
-    w.dirty = Map.new()
+    for pid in w.dirty_rels.keys_view() {
+        if out.contains(pid) {
+            continue
+        }
+        let rels: Vec<str> = []
+        match w.dirty_rels.get_view(pid) {
+            .Some(rmap) => {
+                for r in rmap.keys_view() {
+                    rels.push(r.clone())
+                }
+            },
+            .None => {},
+        }
+        rels.sort()
+        out.insert(pid.clone(), DirtyBatch { full: false, rels: rels })
+    }
+    w.dirty_full = Map.new()
+    w.dirty_rels = Map.new()
     w.debounce_due_ns = 0
     out
 }
 
 pub fn DriveWatcher.has_pending_dirty(w: DriveWatcher) -> bool {
-    w.dirty.len() > 0u64
+    w.dirty_full.len() > 0u64 || w.dirty_rels.len() > 0u64
 }
 
 /// Polls native inotify events for up to `wait_ms` milliseconds.
+/// Records exact changed relative paths (falling back to full scan on directory events or >64 paths).
 /// Returns `true` when at least one dirty pair has passed the 1500ms debounce window and is ready to sync.
 pub fn DriveWatcher.poll(mut w: DriveWatcher, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let evs: Vec<watch.Event> = []
     let _ = try {
         watch.Watch.next_batch(mut w.inner, mut evs, wait_ms)?
     } catch {
-        _ => 0u64,
+        std.sys.IoError { .. } => 0u64,
     }
     let now = paths.now_unix_ns()
     let i: u64 = 0u64
     while i < evs.len() {
         let ev_path = evs[i].path.clone()
+        let is_dir_ev = try {
+            std.sys.Fs.lstat(ev_path)?.kind == .Dir
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
         for p in w.pairs {
             if config.effective_engine(p) != "drive" {
                 continue
@@ -120,10 +151,23 @@ pub fn DriveWatcher.poll(mut w: DriveWatcher, wait_ms: u64) -> bool needs { std.
             if suppressed {
                 continue
             }
-            w.dirty.insert(p.id.clone(), true)
+            if is_dir_ev {
+                w.dirty_full.insert(p.id.clone(), true)
+            } else if !w.dirty_full.contains(p.id) {
+                let rmap: Map<str, bool> = match w.dirty_rels.get_view(p.id) {
+                    .Some(existing) => existing.to_owned(),
+                    .None => Map.new(),
+                }
+                rmap.insert(rel.clone(), true)
+                if rmap.len() > MAX_TARGETED_RELS {
+                    w.dirty_full.insert(p.id.clone(), true)
+                } else {
+                    w.dirty_rels.insert(p.id.clone(), rmap)
+                }
+            }
             w.debounce_due_ns = now + WATCH_DEBOUNCE_MS * 1000000
         }
         i += 1u64
     }
-    w.dirty.len() > 0u64 && w.debounce_due_ns > 0 && now >= w.debounce_due_ns
+    (w.dirty_full.len() > 0u64 || w.dirty_rels.len() > 0u64) && w.debounce_due_ns > 0 && now >= w.debounce_due_ns
 }

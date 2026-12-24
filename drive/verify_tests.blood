@@ -1,0 +1,80 @@
+namespace drive
+
+priv fn make_stub_client() -> DriveClient {
+    let tb = TokenBox {
+        remote: "gdrive-test",
+        conf_path: "/cfg/rclone.conf",
+        client_id: "cid",
+        client_secret: "csec",
+        token: config.RcloneToken {
+            access_token: "test-access-token",
+            token_type: "Bearer",
+            refresh_token: "test-refresh-token",
+            expiry: "2100-01-01T00:00:00Z",
+        },
+    }
+    DriveClient {
+        token_mu: std.sync.Shared.new_mutex(tb),
+    }
+}
+
+test "hermetic DriveClient: about, streaming download MD5, and TOCTOU-safe inline upload over http.Client.Stub + MemFs" {
+    let init_headers = http.ClientHeaders.new()
+    init_headers.append("Location", "https://www.googleapis.com/upload/session/abc")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/drive/v3/about" },
+                200u16,
+                "{\"user\":{\"emailAddress\":\"test@example.com\"},\"storageQuota\":{\"usage\":\"1024\",\"limit\":\"4096\"}}",
+            ),
+            http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: "/drive/v3/files/file42" },
+                200u16,
+                "hello blood streaming drive!",
+            ),
+            http.StubRoute.ok(
+                http.Method.Patch,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files/file42" },
+                200u16,
+                move init_headers,
+                [],
+            ),
+            http.StubRoute.text(
+                http.Method.Put,
+                http.StubMatch.Exact { path: "/upload/session/abc" },
+                200u16,
+                "{\"id\":\"file42\",\"name\":\"player-blood.json\",\"mimeType\":\"application/json\",\"parents\":[\"root\"],\"md5Checksum\":\"deadbeef\",\"size\":\"22\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"9\",\"headRevisionId\":\"rev9\",\"trashed\":false}",
+            ),
+        ],
+    }
+    provide {
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        std.tasks.SimClock,
+        http.Client.Stub(move cfg),
+    } {
+        let client = make_stub_client()
+        defer DriveClient.close(move client)
+
+        // 1. About quota & email
+        let ab = client.get_about()?
+        assert ab.email == "test@example.com"
+        assert ab.used == 1024 && ab.total == 4096 && ab.free == 3072
+
+        // 2. Streaming download into MemFs + on-the-fly MD5 verification
+        std.sys.Fs.make_dir_all("/tmp")?
+        let (written, md5_hex) = client.download_to_tmp("file42", "/tmp/dl.bin", 28, { _, _ => {} })?
+        assert written == 28
+        let want_md5 = paths.md5_hex_bytes(std.bytes.of_str("hello blood streaming drive!"))
+        assert md5_hex == want_md5
+        assert std.sys.Fs.read_text("/tmp/dl.bin")? == "hello blood streaming drive!"
+
+        // 3. TOCTOU-safe inline resumable upload (<= 8 MiB)
+        std.sys.Fs.write("/tmp/player-blood.json", std.bytes.of_str("{\"playing\":true,\"v\":1}"))?
+        let rf = client.upload_resumable(true, "file42", "player-blood.json", "root", 1798135200000000000, "/tmp/player-blood.json", { _, _ => {} })?
+        assert rf.id == "file42" && rf.version == 9 && rf.name == "player-blood.json"
+    }
+}

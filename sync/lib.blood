@@ -12,6 +12,7 @@ pub struct SyncOptions {
     pub max_deletes: i64,
     pub concurrency: u64,
     pub hostname: str,
+    pub dirty_rels: Vec<str>,
 }
 
 pub fn SyncOptions.default(host: str) -> SyncOptions {
@@ -21,6 +22,7 @@ pub fn SyncOptions.default(host: str) -> SyncOptions {
         max_deletes: DEFAULT_MAX_DELETES,
         concurrency: DEFAULT_CONCURRENCY,
         hostname: if host.len() > 0u64 { host.clone() } else { "local" },
+        dirty_rels: [],
     }
 }
 
@@ -362,7 +364,7 @@ priv fn ensure_remote_dir(
         e => fail SyncError.msg("create folder ${clean}: ${e.message}"),
     }
     let now_s = paths.now_unix_sec()
-    st.items.insert(created.id.clone(), state.DriveItem {
+    st.put(created.id.clone(), state.DriveItem {
         id: created.id.clone(),
         parent_id: parent_id,
         name: name,
@@ -496,7 +498,7 @@ priv fn execute_download_one(
     client: drive.DriveClient,
     job: DownloadJob,
     prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
-) -> DownloadDone needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+) -> DownloadDone needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let dir = paths.dir_name(job.full)
     if dir.len() > 0u64 {
         let _ = try {
@@ -591,7 +593,7 @@ priv fn run_download_pool(
     jobs: Vec<DownloadJob>,
     concurrency: u64,
     prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
-) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { SyncError } {
+) needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
     if jobs.len() == 0u64 {
         return
     }
@@ -649,7 +651,7 @@ priv fn run_download_pool(
                 match r.item {
                     .Some(it) => {
                         let fid = it.id.clone()
-                        st.items.insert(fid.clone(), it)
+                        st.put(fid.clone(), it)
                         stats.downloaded += 1
                         stats.events.push(SyncEvent { action: "download", rel: r.rel.clone(), file_id: fid.clone() })
                         state.record_drive_event(pair.id, "download", r.rel.clone(), fid)
@@ -785,7 +787,7 @@ priv fn run_upload_pool(
                 match r.item {
                     .Some(it) => {
                         let fid = it.id.clone()
-                        st.items.insert(fid.clone(), it)
+                        st.put(fid.clone(), it)
                         stats.uploaded += 1
                         stats.events.push(SyncEvent { action: "upload", rel: r.rel.clone(), file_id: fid.clone() })
                         state.record_drive_event(pair.id, "upload", r.rel.clone(), fid)
@@ -823,7 +825,7 @@ priv fn handle_conflict(
     full: str,
     opts: SyncOptions,
     prog: std.sync.Shared<std.sync.Mutex<ProgressBox>>,
-) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { SyncError } {
+) needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
     stats.conflicts += 1
     let utc_date = paths.format_utc_date(paths.now_unix_sec())
     let cfull = conflict_path(full.clone(), opts.hostname, utc_date)
@@ -873,7 +875,7 @@ priv fn sync_drive_initial(
     mut st: state.DriveState,
     opts: SyncOptions,
     daemon_alive: bool,
-) -> SyncStats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { SyncError } {
+) -> SyncStats needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
     let stats = SyncStats.empty()
     let root_id = try { client.get_root_id()? } catch { e => fail SyncError.msg("get_root_id: ${e.message}") }
     let start_token = try { client.get_start_page_token()? } catch { e => fail SyncError.msg("get_start_page_token: ${e.message}") }
@@ -938,7 +940,7 @@ priv fn sync_drive_initial(
                 if !opts.dry_run {
                     let _ = try { std.sys.Fs.make_dir_all(full)?; true } catch { _ => false }
                 }
-                st.items.insert(rf.id.clone(), state.DriveItem {
+                st.put(rf.id.clone(), state.DriveItem {
                     id: rf.id.clone(),
                     parent_id: rf.parent_id(),
                     name: rf.name.clone(),
@@ -996,7 +998,7 @@ priv fn sync_drive_initial(
                             }
                             if matched {
                                 stats.adopted += 1
-                                st.items.insert(rf.id.clone(), state.DriveItem {
+                                st.put(rf.id.clone(), state.DriveItem {
                                     id: rf.id.clone(),
                                     parent_id: rf.parent_id(),
                                     name: rf.name.clone(),
@@ -1093,7 +1095,7 @@ priv fn sync_drive_incremental(
     opts: SyncOptions,
     daemon_alive: bool,
     move prefetched: Option<(Vec<drive.DriveChange>, str)>,
-) -> SyncStats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { SyncError } {
+) -> SyncStats needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
     let stats = SyncStats.empty()
     let (changes, new_token) = match move prefetched {
         .Some((chs, tok)) => (chs, tok),
@@ -1209,7 +1211,7 @@ priv fn sync_drive_incremental(
                             if !opts.dry_run {
                                 let _ = try { std.sys.Fs.remove(old_full)?; true } catch { _ => false }
                             }
-                            let _ = st.items.remove(cid)
+                            st.remove_item(cid)
                             let _ = dir_by_rel.remove(old_rel)
                             dir_changed = true
                         },
@@ -1225,7 +1227,7 @@ priv fn sync_drive_incremental(
                             .None => continue,
                         }
                         if new_rel.len() == 0u64 || config.excluded_path(pair, new_rel) || config.drive_ignored(new_rel) {
-                            let _ = st.items.remove(cid)
+                            st.remove_item(cid)
                             continue
                         }
                         let new_full = config.local_path_for_rel(pair, new_rel)
@@ -1252,7 +1254,7 @@ priv fn sync_drive_incremental(
                                                 if dit.rel_path.starts_with(old_pref) {
                                                     let tail = dit.rel_path[old_pref.len()..dit.rel_path.len()].clone()
                                                     dit.rel_path = "${new_rel}/${tail}"
-                                                    st.items.insert(dk.clone(), dit)
+                                                    st.put(dk.clone(), dit)
                                                 }
                                             },
                                             .None => {},
@@ -1261,7 +1263,7 @@ priv fn sync_drive_incremental(
                                     ex.rel_path = new_rel.clone()
                                     ex.name = rf.name.clone()
                                     ex.parent_id = rf.parent_id()
-                                    st.items.insert(cid.clone(), ex)
+                                    st.put(cid.clone(), ex)
                                     stats.moved += 1
                                     stats.events.push(SyncEvent { action: "move", rel: new_rel, file_id: cid.clone() })
                                     dir_changed = true
@@ -1272,7 +1274,7 @@ priv fn sync_drive_incremental(
                                     let _ = try { std.sys.Fs.make_dir_all(new_full)?; true } catch { _ => false }
                                 }
                                 dir_by_rel.insert(new_rel.clone(), cid.clone())
-                                st.items.insert(cid.clone(), state.DriveItem {
+                                st.put(cid.clone(), state.DriveItem {
                                     id: cid.clone(),
                                     parent_id: rf.parent_id(),
                                     name: rf.name.clone(),
@@ -1328,13 +1330,13 @@ priv fn sync_drive_incremental(
                                     let loc = loc_v.to_owned()
                                     if is_local_dirty(loc.clone(), ex.clone()) {
                                         // Preserve local edit; untrack so Step 3 re-uploads as new file.
-                                        let _ = st.items.remove(cid)
+                                        st.remove_item(cid)
                                     } else {
                                         if !opts.dry_run {
                                             let _ = try { std.sys.Fs.remove(loc.full)?; true } catch { _ => false }
                                         }
                                         let _ = local_map.remove(ex.rel_path)
-                                        let _ = st.items.remove(cid)
+                                        st.remove_item(cid)
                                         remote_touched_ids.insert(cid.clone(), true)
                                         remote_touched_paths.insert(ex.rel_path.clone(), true)
                                         stats.trashed += 1
@@ -1342,7 +1344,7 @@ priv fn sync_drive_incremental(
                                     }
                                 },
                                 .None => {
-                                    let _ = st.items.remove(cid)
+                                    st.remove_item(cid)
                                     remote_touched_ids.insert(cid.clone(), true)
                                 },
                             }
@@ -1358,13 +1360,13 @@ priv fn sync_drive_incremental(
                         let prel = match resolve_folder_rel(pid, st.root_id, folders) {
                             .Some(r) => r,
                             .None => {
-                                let _ = st.items.remove(cid)
+                                st.remove_item(cid)
                                 continue
                             },
                         }
                         let new_rel = if prel.len() > 0u64 { "${prel}/${rf.name}" } else { rf.name.clone() }
                         if config.excluded_path(pair, new_rel) || config.drive_ignored(new_rel) {
-                            let _ = st.items.remove(cid)
+                            st.remove_item(cid)
                             continue
                         }
                         if config.is_google_doc_mime(rf.mime_type) {
@@ -1402,7 +1404,7 @@ priv fn sync_drive_incremental(
                                     ex.rel_path = new_rel.clone()
                                     ex.name = rf.name.clone()
                                     ex.parent_id = pid.clone()
-                                    st.items.insert(cid.clone(), ex.clone())
+                                    st.put(cid.clone(), ex.clone())
                                     existing_opt = .Some(ex)
                                     stats.moved += 1
                                     stats.events.push(SyncEvent { action: "move", rel: new_rel.clone(), file_id: cid.clone() })
@@ -1415,7 +1417,7 @@ priv fn sync_drive_incremental(
                                 .Some(ex) => {
                                     ex.remote_version = rf.version
                                     ex.head_rev_id = rf.head_rev_id
-                                    st.items.insert(cid.clone(), ex)
+                                    st.put(cid.clone(), ex)
                                 },
                                 .None => {},
                             }
@@ -1444,7 +1446,7 @@ priv fn sync_drive_incremental(
                                             let lmd5 = try { paths.md5_file_hex(loc.full)? } catch { _ => "" }
                                             if loc.size == rf.size && rf.md5.len() > 0u64 && paths.eq_ascii_ci(lmd5, rf.md5) {
                                                 stats.adopted += 1
-                                                st.items.insert(rf.id.clone(), state.DriveItem {
+                                                st.put(rf.id.clone(), state.DriveItem {
                                                     id: rf.id.clone(),
                                                     parent_id: pid,
                                                     name: rf.name.clone(),
@@ -1557,7 +1559,7 @@ priv fn sync_drive_incremental(
                                 it.rel_path = mloc.rel.clone()
                                 it.name = new_name
                                 it.parent_id = new_parent
-                                st.items.insert(it.id.clone(), it.clone())
+                                st.put(it.id.clone(), it.clone())
                                 by_rel.insert(it.rel_path.clone(), it.clone())
                                 renamed_inodes.insert(it.local_inode, mloc.rel.clone())
                                 stats.moved += 1
@@ -1624,7 +1626,7 @@ priv fn sync_drive_incremental(
             }
             state.record_drive_event(pair.id, "trash", mit.rel_path.clone(), mit.id.clone())
         }
-        let _ = st.items.remove(mit.id)
+        st.remove_item(mit.id)
         stats.trashed += 1
         stats.events.push(SyncEvent { action: "trash", rel: mit.rel_path.clone(), file_id: mit.id.clone() })
     }
@@ -1659,7 +1661,7 @@ priv fn sync_drive_incremental(
                                 tracked.local_size = loc.size
                                 tracked.local_mod_ns = loc.mod_ns
                                 tracked.local_inode = loc.inode
-                                st.items.insert(tracked.id.clone(), tracked)
+                                st.put(tracked.id.clone(), tracked)
                             }
                             continue
                         }
@@ -1732,17 +1734,230 @@ priv fn sync_drive_incremental(
     stats
 }
 
+/// Fast-path targeted sync for 1..64 inotify-reported local file changes when Drive has 0 remote changes.
+/// Never walks the full local tree and never loads the 47k-row `items` table.
+/// Returns `.None` whenever any path needs a full incremental reconcile (e.g. dir move, new parent dir, remote race).
+priv fn try_sync_drive_targeted(
+    client: drive.DriveClient,
+    pair: config.Pair,
+    root_id: str,
+    dirty_rels: Vec<str>,
+) -> Option<SyncStats> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
+    let stats = SyncStats.empty()
+    let now_s = paths.now_unix_sec()
+    for rel in dirty_rels {
+        if rel.len() == 0u64 || config.excluded_path(pair, rel) || config.drive_ignored(rel) {
+            continue
+        }
+        let full = config.local_path_for_rel(pair, rel)
+        let st_opt = try {
+            Option.Some(std.sys.Fs.lstat(full.clone())?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+        }
+        let tracked_opt = try {
+            state.load_drive_item_by_rel(pair.id, rel.clone())?
+        } catch {
+            _ => return .None,
+        }
+        match st_opt {
+            .None => {
+                match tracked_opt {
+                    .None => {},
+                    .Some(tracked) => {
+                        if tracked.is_dir {
+                            return .None
+                        }
+                        let cur_opt = try {
+                            Option.Some(client.get_file_meta(tracked.id)?)
+                        } catch {
+                            _ => Option<drive.DriveFile>.None,
+                        }
+                        match cur_opt {
+                            .Some(cur) => {
+                                if !cur.trashed && remote_content_changed(.Some(tracked.clone()), cur) {
+                                    return .None
+                                }
+                            },
+                            .None => {},
+                        }
+                        let _ = try {
+                            client.trash_file(tracked.id)?
+                            true
+                        } catch {
+                            e => fail SyncError.msg("trash ${rel}: ${e.message}"),
+                        }
+                        let _ = try {
+                            state.delete_drive_item_single(pair.id, tracked.id)?
+                            true
+                        } catch {
+                            _ => return .None,
+                        }
+                        stats.trashed += 1
+                        stats.events.push(SyncEvent { action: "trash", rel: rel.clone(), file_id: tracked.id.clone() })
+                    },
+                }
+            },
+            .Some(fst) => {
+                if fst.kind == .Dir || fst.kind == .Symlink {
+                    return .None
+                }
+                let loc = LocalEntry {
+                    rel: rel.clone(),
+                    full: full.clone(),
+                    is_dir: false,
+                    size: fst.len.to_i64(),
+                    mod_ns: fst.modified.ns,
+                    inode: fst.inode,
+                }
+                match tracked_opt {
+                    .Some(tracked) => {
+                        if tracked.is_dir {
+                            return .None
+                        }
+                        if !is_local_dirty(loc, tracked) {
+                            continue
+                        }
+                        let name = paths.base_name(rel)
+                        let rf = try {
+                            client.upload_resumable(true, tracked.id, name, tracked.parent_id, loc.mod_ns, full.clone(), { _, _ => {} })?
+                        } catch {
+                            e => fail SyncError.msg("upload ${rel}: ${e.message}"),
+                        }
+                        let updated = state.DriveItem {
+                            id: rf.id.clone(),
+                            parent_id: if rf.parent_id().len() > 0u64 { rf.parent_id() } else { tracked.parent_id.clone() },
+                            name: if rf.name.len() > 0u64 { rf.name.clone() } else { paths.base_name(rel) },
+                            rel_path: rel.clone(),
+                            is_dir: false,
+                            mime_type: rf.mime_type.clone(),
+                            remote_version: rf.version,
+                            head_rev_id: rf.head_rev_id.clone(),
+                            remote_md5: rf.md5.clone(),
+                            remote_size: if rf.size > 0 { rf.size } else { loc.size },
+                            remote_mod_ns: if rf.mod_ns > 0 { rf.mod_ns } else { loc.mod_ns },
+                            local_size: loc.size,
+                            local_mod_ns: loc.mod_ns,
+                            local_inode: loc.inode,
+                            synced_at: now_s,
+                        }
+                        let _ = try {
+                            state.upsert_drive_item_single(pair.id, updated)?
+                            true
+                        } catch {
+                            _ => return .None,
+                        }
+                        stats.uploaded += 1
+                        stats.events.push(SyncEvent { action: "upload", rel: rel.clone(), file_id: rf.id.clone() })
+                    },
+                    .None => {
+                        let parent_rel = paths.dir_name(rel)
+                        let parent_id = if parent_rel.len() == 0u64 {
+                            root_id.clone()
+                        } else {
+                            let pid_opt = try {
+                                state.load_drive_dir_id_by_rel(pair.id, parent_rel)?
+                            } catch {
+                                _ => Option<str>.None,
+                            }
+                            match pid_opt {
+                                .Some(pid) => pid,
+                                .None => return .None,
+                            }
+                        }
+                        let name = paths.base_name(rel)
+                        let rf = try {
+                            client.upload_resumable(false, "", name, parent_id.clone(), loc.mod_ns, full.clone(), { _, _ => {} })?
+                        } catch {
+                            e => fail SyncError.msg("upload ${rel}: ${e.message}"),
+                        }
+                        let created = state.DriveItem {
+                            id: rf.id.clone(),
+                            parent_id: if rf.parent_id().len() > 0u64 { rf.parent_id() } else { parent_id },
+                            name: if rf.name.len() > 0u64 { rf.name.clone() } else { paths.base_name(rel) },
+                            rel_path: rel.clone(),
+                            is_dir: false,
+                            mime_type: rf.mime_type.clone(),
+                            remote_version: rf.version,
+                            head_rev_id: rf.head_rev_id.clone(),
+                            remote_md5: rf.md5.clone(),
+                            remote_size: if rf.size > 0 { rf.size } else { loc.size },
+                            remote_mod_ns: if rf.mod_ns > 0 { rf.mod_ns } else { loc.mod_ns },
+                            local_size: loc.size,
+                            local_mod_ns: loc.mod_ns,
+                            local_inode: loc.inode,
+                            synced_at: now_s,
+                        }
+                        let _ = try {
+                            state.upsert_drive_item_single(pair.id, created)?
+                            true
+                        } catch {
+                            _ => return .None,
+                        }
+                        stats.uploaded += 1
+                        stats.events.push(SyncEvent { action: "upload", rel: rel.clone(), file_id: rf.id.clone() })
+                    },
+                }
+            },
+        }
+    }
+    .Some(stats)
+}
+
+priv fn is_echo_change_single(pair_id: str, ch: drive.DriveChange) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let ex_opt = try {
+        state.load_drive_item_by_id(pair_id, ch.file_id)?
+    } catch {
+        _ => return false,
+    }
+    if ch.removed {
+        return match ex_opt {
+            .None => true,
+            .Some(_) => false,
+        }
+    }
+    match ch.file {
+        .None => match ex_opt {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(rf) => {
+            if rf.trashed {
+                return match ex_opt {
+                    .None => true,
+                    .Some(_) => false,
+                }
+            }
+            match ex_opt {
+                .None => false,
+                .Some(ex) => {
+                    if ex.is_dir != rf.is_dir() || ex.name != rf.name || ex.parent_id != rf.parent_id() {
+                        return false
+                    }
+                    if rf.is_dir() {
+                        return true
+                    }
+                    if ex.remote_version != 0 && rf.version == ex.remote_version {
+                        return true
+                    }
+                    ex.remote_md5.len() > 0u64 && paths.eq_ascii_ci(rf.md5, ex.remote_md5)
+                },
+            }
+        },
+    }
+}
+
 pub fn sync_drive_pair(
     client: drive.DriveClient,
     cfg: config.Config,
     pair: config.Pair,
     opts: SyncOptions,
     daemon_alive: bool,
-) -> SyncStats needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { SyncError } {
+) -> SyncStats needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { SyncError } {
     let mounted = try {
         std.sys.Fs.stat(pair.local)?.kind is .Dir
     } catch {
-        _ => false,
+        std.sys.IoError { .. } => false,
     }
     if !mounted {
         fail SyncError.msg("${pair.local} is not mounted")
@@ -1753,11 +1968,12 @@ pub fn sync_drive_pair(
         max_deletes: if opts.max_deletes > 0 { opts.max_deletes } else { DEFAULT_MAX_DELETES },
         concurrency: if opts.dry_run { 1u64 } else if opts.concurrency > 0u64 { opts.concurrency } else { DEFAULT_CONCURRENCY },
         hostname: if opts.hostname.len() > 0u64 { opts.hostname.clone() } else { "local" },
+        dirty_rels: opts.dirty_rels.clone(),
     }
-    // Zero-row-load fast path for idle remote-only polls: read only (root_id, change_token)
-    // and query Drive changes before ever touching the 40k+ row `items` table.
+    // Zero-row-load fast path for idle remote-only polls AND targeted inotify dirty-path syncs:
+    // read only (root_id, change_token) and check echo changes via indexed PK lookups before ever loading 47k+ rows.
     let prefetched: Option<(Vec<drive.DriveChange>, str)> = .None
-    if eff_opts.remote_only {
+    if eff_opts.remote_only || (!eff_opts.dry_run && eff_opts.dirty_rels.len() > 0u64) {
         let meta_opt = try {
             state.load_drive_pair_meta(pair.id)?
         } catch {
@@ -1771,16 +1987,39 @@ pub fn sync_drive_pair(
                     } catch {
                         e => fail SyncError.msg("list_changes: ${e.message}"),
                     }
-                    if chs.len() == 0u64 {
-                        if !eff_opts.dry_run && ntok != ctok {
-                            let _ = try {
-                                state.update_drive_change_token(pair.id, ntok)?
-                                true
-                            } catch {
-                                _ => false,
-                            }
+                    let all_echo = true
+                    for ch in chs {
+                        if !is_echo_change_single(pair.id, ch) {
+                            all_echo = false
+                            break
                         }
-                        return SyncStats.empty()
+                    }
+                    if all_echo {
+                        if eff_opts.remote_only {
+                            if !eff_opts.dry_run && ntok != ctok {
+                                let _ = try {
+                                    state.update_drive_change_token(pair.id, ntok)?
+                                    true
+                                } catch {
+                                    _ => false,
+                                }
+                            }
+                            return SyncStats.empty()
+                        }
+                        match try_sync_drive_targeted(client, pair, rid, eff_opts.dirty_rels.clone())? {
+                            .Some(tstats) => {
+                                if ntok != ctok {
+                                    let _ = try {
+                                        state.update_drive_change_token(pair.id, ntok)?
+                                        true
+                                    } catch {
+                                        _ => false,
+                                    }
+                                }
+                                return tstats
+                            },
+                            .None => {},
+                        }
                     }
                     prefetched = .Some((chs, ntok))
                 }
