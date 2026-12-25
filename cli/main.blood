@@ -524,7 +524,7 @@ priv fn cmd_remove(pair_id: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.s
     0u8
 }
 
-priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -544,22 +544,22 @@ priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.
         print_err("rclone not found (needed for browser OAuth sign-in)")
         return 1u8
     }
-    let _ = try { paths.ensure_private_dir(paths.config_dir())?; true } catch { _ => false }
+    let _ = try { paths.ensure_private_dir_strict(paths.config_dir())?; true } catch { _ => false }
+    let rconf = paths.rclone_config_file()
+    let wrote_sec = try {
+        config.write_rclone_drive_section(rconf.clone(), pair.remote.clone(), cfg.client_id.clone(), cfg.client_secret.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !wrote_sec {
+        print_err("failed to write rclone config")
+        return 1u8
+    }
+    paths.chmod_0600(rconf.clone())
     let label = if pair.name.len() > 0u64 { pair.name.clone() } else { pair.id.clone() }
     print_out("Sign in to Google Drive for ${label}...")
-    let args: Vec<str> = [
-        "--config", paths.rclone_config_file(),
-        "config", "create", pair.remote.clone(), "drive",
-        "scope", "drive",
-    ]
-    if cfg.client_id.len() > 0u64 {
-        args.push("client_id")
-        args.push(cfg.client_id.clone())
-    }
-    if cfg.client_secret.len() > 0u64 {
-        args.push("client_secret")
-        args.push(cfg.client_secret.clone())
-    }
+    let args = config.rclone_connect_args(rconf.clone(), pair.remote.clone())
     let cmd = make_cmd(rclone, args)
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
@@ -571,6 +571,7 @@ priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.
     } catch {
         _ => 1,
     }
+    paths.chmod_0600(rconf)
     if rc != 0 {
         print_err("rclone sign-in failed (exit ${rc})")
         return 1u8
@@ -1679,6 +1680,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         print_err("usage: evosync status|daemon|start|stop|pause|resume|add|remove|connect|set-client|set-engine|folders|set-folder|set-root|dry-run|bootstrap|sync|open")
         return 1u8
     }
+    let _ = try { paths.ensure_private_dir_strict(paths.config_dir())?; true } catch { _ => false }
+    let _ = try { paths.ensure_private_dir_strict(paths.state_dir())?; true } catch { _ => false }
     let cmd = args[0u64]
     if cmd == "status" {
         return cmd_status()

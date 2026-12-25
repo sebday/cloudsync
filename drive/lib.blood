@@ -50,6 +50,14 @@ pub struct AboutInfo {
     pub free: i64,
 }
 
+pub struct UploadResult {
+    pub file: DriveFile,
+    pub local_size: i64,
+    pub local_mod_ns: i64,
+    pub local_inode: u64,
+    pub local_md5: str,
+}
+
 pub struct TokenBox {
     pub remote: str,
     pub conf_path: str,
@@ -733,9 +741,17 @@ pub fn DriveClient.download_to_tmp(
     }
 }
 
-/// Resumable 8 MiB chunked upload for both new files (`is_update = false`) and updates (`is_update = true`).
-/// Files `<= 8 MiB` are snapshotted into memory before session init so a concurrent local edit
-/// can never cause a `Content-Range` / `X-Upload-Content-Length` mismatch (TOCTOU 400).
+priv fn stat_matches_pre(pre_st: std.sys.Stat, post_st: std.sys.Stat) -> bool {
+    post_st.len == pre_st.len
+        && post_st.modified.ns == pre_st.modified.ns
+        && post_st.inode == pre_st.inode
+        && post_st.dev == pre_st.dev
+}
+
+/// Resumable chunked upload for both new files (`is_update = false`) and updates (`is_update = true`).
+/// Opens the local file once with `O_NOFOLLOW` BEFORE resumable session init, fstats the open fd,
+/// computes streaming MD5 over the exact uploaded bytes, verifies `rf.md5` and post-upload `fstat`,
+/// and returns the verified fd stat alongside the remote `DriveFile` metadata.
 pub fn DriveClient.upload_resumable(
     c: DriveClient,
     is_update: bool,
@@ -745,22 +761,77 @@ pub fn DriveClient.upload_resumable(
     mod_ns: i64,
     local_path: str,
     on_progress: |i64, i64| -> (),
-) -> DriveFile needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { DriveError } {
-    let st = try {
-        std.sys.Fs.stat(local_path)?
+) -> UploadResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { DriveError } {
+    c.upload_resumable_chunked(is_update, file_id, name, parent_id, mod_ns, local_path, UPLOAD_CHUNK_BYTES, on_progress)?
+}
+
+pub fn DriveClient.upload_resumable_chunked(
+    c: DriveClient,
+    is_update: bool,
+    file_id: str,
+    name: str,
+    parent_id: str,
+    mod_ns: i64,
+    local_path: str,
+    chunk_bytes: u64,
+    on_progress: |i64, i64| -> (),
+) -> UploadResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { DriveError } {
+    let eff_chunk = if chunk_bytes == 0u64 { UPLOAD_CHUNK_BYTES } else { chunk_bytes }
+    let fd = try {
+        std.sys.Fs.open(local_path, .ReadNonBlockNoFollow)?
     } catch {
-        std.sys.IoError { .. } => fail DriveError.msg(0, "stat failed on ${local_path}"),
+        e => fail DriveError.msg(0, "open failed on ${local_path}: ${e.kind.message()}"),
     }
-    let total_u64 = st.len
+    defer std.sys.Fs.close_quiet(move fd)
+    let pre_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail DriveError.msg(0, "fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if !(pre_st.kind is .File) {
+        fail DriveError.msg(0, "refusing to upload non-regular file ${local_path}")
+    }
+    let total_u64 = pre_st.len
+    let eff_mod_ns = if pre_st.modified.ns > 0 { pre_st.modified.ns } else { mod_ns }
     let inline_buf: Vec<u8> = []
+    let inline_md5 = ""
     let use_inline = false
-    if total_u64 <= UPLOAD_CHUNK_BYTES {
-        inline_buf = try {
-            std.sys.Fs.read(local_path)?
-        } catch {
-            std.sys.IoError { .. } => fail DriveError.msg(0, "read failed on ${local_path}"),
+    if total_u64 <= eff_chunk {
+        inline_buf = Vec.with_capacity(total_u64)
+        let rbuf = std.bytes.Bytes.with_capacity(if total_u64 > 0u64 { total_u64 } else { 1u64 })
+        let read_off: u64 = 0u64
+        loop {
+            rbuf.clear()
+            let want = (total_u64 - read_off) + 1u64
+            let n = try {
+                std.sys.Fs.read_at(fd, read_off, want, mut rbuf)?
+            } catch {
+                e => fail DriveError.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
+            }
+            if n == 0u64 {
+                break
+            }
+            let view_b = rbuf.view_of()
+            let k: u64 = 0u64
+            while k < n {
+                inline_buf.push(view_b[k])
+                k += 1u64
+            }
+            read_off += n
+            if read_off > total_u64 {
+                fail DriveError.msg(0, "local file grew during upload snapshot: ${local_path}")
+            }
+            continue
         }
-        total_u64 = inline_buf.len()
+        let snap_st = try {
+            std.sys.Fs.stat_fd(fd)?
+        } catch {
+            e => fail DriveError.msg(0, "post-snapshot fstat failed on ${local_path}: ${e.kind.message()}"),
+        }
+        if inline_buf.len() != total_u64 || !stat_matches_pre(pre_st, snap_st) {
+            fail DriveError.msg(0, "local file changed during upload snapshot: ${local_path}")
+        }
+        inline_md5 = paths.md5_hex_bytes(inline_buf)
         use_inline = true
     }
     let total_i64 = total_u64.to_i64()
@@ -772,8 +843,8 @@ pub fn DriveClient.upload_resumable(
             meta.push("parents", paths.json_list(pvec))
         }
     }
-    if mod_ns > 0 {
-        meta.push("modifiedTime", std.json.Value.Str(paths.format_rfc3339_ns(mod_ns)))
+    if eff_mod_ns > 0 {
+        meta.push("modifiedTime", std.json.Value.Str(paths.format_rfc3339_ns(eff_mod_ns)))
     }
     let meta_str = meta.finish().encode()
     let meta_bytes: Vec<u8> = Vec.with_capacity(meta_str.len())
@@ -858,9 +929,19 @@ pub fn DriveClient.upload_resumable(
         } catch {
             std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
         }
-        return parse_drive_file(parsed)
+        let rf = parse_drive_file(parsed)
+        if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
+            fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+        }
+        return UploadResult {
+            file: rf,
+            local_size: 0,
+            local_mod_ns: pre_st.modified.ns,
+            local_inode: pre_st.inode,
+            local_md5: inline_md5,
+        }
     }
-    // Single-shot upload from the pre-read snapshot for files <= 8 MiB (zero TOCTOU).
+    // Single-shot upload from the pre-read snapshot for files <= chunk_bytes (zero TOCTOU).
     if use_inline {
         let range = "bytes 0-"
         std.text.push_i64(mut range, total_i64 - 1)
@@ -881,32 +962,42 @@ pub fn DriveClient.upload_resumable(
             } catch {
                 std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
             }
-            return parse_drive_file(parsed)
+            let rf = parse_drive_file(parsed)
+            if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
+                fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+            }
+            if rf.size > 0 && rf.size != total_i64 {
+                fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+            }
+            return UploadResult {
+                file: rf,
+                local_size: total_i64,
+                local_mod_ns: pre_st.modified.ns,
+                local_inode: pre_st.inode,
+                local_md5: inline_md5,
+            }
         }
         fail DriveError.msg(resp.status.to_i64(), "upload inline ${resp.status}: ${text}")
     }
-    let fd = try {
-        std.sys.Fs.open(local_path, .Read)?
-    } catch {
-        std.sys.IoError { .. } => fail DriveError.msg(0, "cannot open ${local_path} for upload"),
-    }
-    defer std.sys.Fs.close_quiet(move fd)
+    // Multi-chunk streaming upload from the already-opened fd with streaming MD5 + post-upload fstat verification.
+    let hasher = paths.Md5Hasher.new()
     let offset: u64 = 0u64
-    let buf = std.bytes.Bytes.with_capacity(UPLOAD_CHUNK_BYTES)
+    let buf = std.bytes.Bytes.with_capacity(eff_chunk)
     loop {
         buf.clear()
         let remain = total_u64 - offset
-        let want = if remain > UPLOAD_CHUNK_BYTES { UPLOAD_CHUNK_BYTES } else { remain }
+        let want = if remain > eff_chunk { eff_chunk } else { remain }
         let n = try {
             std.sys.Fs.read_at(fd, offset, want, mut buf)?
         } catch {
-            std.sys.IoError { .. } => fail DriveError.msg(0, "read_at failed on ${local_path}"),
+            e => fail DriveError.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
         }
         if n == 0u64 {
-            fail DriveError.msg(0, "unexpected EOF while uploading ${local_path}")
+            fail DriveError.msg(0, "unexpected EOF (file shrank during upload) on ${local_path}")
         }
-        let chunk_vec: Vec<u8> = Vec.with_capacity(n)
         let view_b = buf.view_of()
+        hasher.update(view_b)
+        let chunk_vec: Vec<u8> = Vec.with_capacity(n)
         let k: u64 = 0u64
         while k < n {
             chunk_vec.push(view_b[k])
@@ -935,12 +1026,37 @@ pub fn DriveClient.upload_resumable(
         }
         let text = body_str(resp.body)
         if resp.status >= 200u16 && resp.status < 300u16 {
+            if offset != total_u64 {
+                fail DriveError.msg(resp.status.to_i64(), "upload completed prematurely at ${offset}/${total_u64} on ${local_path}")
+            }
             let parsed = try {
                 std.json.Value.parse(text)?
             } catch {
                 std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
             }
-            return parse_drive_file(parsed)
+            let rf = parse_drive_file(parsed)
+            let local_md5 = paths.hex_lower(hasher.finish())
+            if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(local_md5, rf.md5) {
+                fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${local_md5} != remote ${rf.md5}")
+            }
+            if rf.size > 0 && rf.size != total_i64 {
+                fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+            }
+            let post_st = try {
+                std.sys.Fs.stat_fd(fd)?
+            } catch {
+                e => fail DriveError.msg(0, "post-upload fstat failed on ${local_path}: ${e.kind.message()}"),
+            }
+            if !stat_matches_pre(pre_st, post_st) {
+                fail DriveError.msg(0, "local file changed during chunked upload: ${local_path}")
+            }
+            return UploadResult {
+                file: rf,
+                local_size: total_i64,
+                local_mod_ns: pre_st.modified.ns,
+                local_inode: pre_st.inode,
+                local_md5: local_md5,
+            }
         }
         fail DriveError.msg(resp.status.to_i64(), "upload chunk ${resp.status}: ${text}")
     }

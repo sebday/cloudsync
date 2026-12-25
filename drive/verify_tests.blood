@@ -21,6 +21,9 @@ priv fn make_stub_client() -> DriveClient {
 test "hermetic DriveClient: about, streaming download MD5, and TOCTOU-safe inline upload over http.Client.Stub + MemFs" {
     let init_headers = http.ClientHeaders.new()
     init_headers.append("Location", "https://www.googleapis.com/upload/session/abc")?
+    let inline_body = "{\"playing\":true,\"v\":1}"
+    let inline_md5 = paths.md5_hex_bytes(std.bytes.of_str(inline_body))
+    let inline_resp = "{\"id\":\"file42\",\"name\":\"player-blood.json\",\"mimeType\":\"application/json\",\"parents\":[\"root\"],\"md5Checksum\":\"${inline_md5}\",\"size\":\"22\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"9\",\"headRevisionId\":\"rev9\",\"trashed\":false}"
     let cfg = http.ClientStubConfig {
         routes: [
             http.StubRoute.text(
@@ -46,7 +49,7 @@ test "hermetic DriveClient: about, streaming download MD5, and TOCTOU-safe inlin
                 http.Method.Put,
                 http.StubMatch.Exact { path: "/upload/session/abc" },
                 200u16,
-                "{\"id\":\"file42\",\"name\":\"player-blood.json\",\"mimeType\":\"application/json\",\"parents\":[\"root\"],\"md5Checksum\":\"deadbeef\",\"size\":\"22\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"9\",\"headRevisionId\":\"rev9\",\"trashed\":false}",
+                inline_resp,
             ),
         ],
     }
@@ -73,8 +76,176 @@ test "hermetic DriveClient: about, streaming download MD5, and TOCTOU-safe inlin
         assert std.sys.Fs.read_text("/tmp/dl.bin")? == "hello blood streaming drive!"
 
         // 3. TOCTOU-safe inline resumable upload (<= 8 MiB)
-        std.sys.Fs.write("/tmp/player-blood.json", std.bytes.of_str("{\"playing\":true,\"v\":1}"))?
-        let rf = client.upload_resumable(true, "file42", "player-blood.json", "root", 1798135200000000000, "/tmp/player-blood.json", { _, _ => {} })?
-        assert rf.id == "file42" && rf.version == 9 && rf.name == "player-blood.json"
+        std.sys.Fs.write("/tmp/player-blood.json", std.bytes.of_str(inline_body))?
+        let up = client.upload_resumable(true, "file42", "player-blood.json", "root", 1798135200000000000, "/tmp/player-blood.json", { _, _ => {} })?
+        assert up.file.id == "file42" && up.file.version == 9 && up.file.name == "player-blood.json"
+        assert up.local_size == 22 && up.local_md5 == inline_md5
+    }
+}
+
+test "chunked upload (> chunk_bytes): streaming MD5 verification and verified fd stat" {
+    provide { std.sys.Host } {
+        provide {
+            std.tasks.Tasks.Deterministic,
+            std.tasks.SimClock,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let fpath = std.path.join(dir.path(), "big.bin")
+            let data: Vec<u8> = Vec.with_capacity(160u64)
+            let i: u64 = 0u64
+            while i < 160u64 {
+                data.push(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+                i += 1u64
+            }
+            std.sys.Fs.write(fpath, data.clone())?
+            let expected_st = std.sys.Fs.lstat(fpath)?
+            let expected_md5 = paths.md5_hex_bytes(data)
+
+            let init_headers = http.ClientHeaders.new()
+            init_headers.append("Location", "https://www.googleapis.com/upload/session/chunked1")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_headers,
+                [],
+            ))
+            http.ClientStubCtrl.on_put("/upload/session/chunked1", 308u16, "")
+
+            let final_json = "{\"id\":\"big1\",\"name\":\"big.bin\",\"mimeType\":\"application/octet-stream\",\"parents\":[\"root\"],\"md5Checksum\":\"${expected_md5}\",\"size\":\"160\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"rev1\",\"trashed\":false}"
+            let client = make_stub_client()
+            defer DriveClient.close(move client)
+
+            let up = client.upload_resumable_chunked(false, "", "big.bin", "root", 0, fpath, 64u64, { done, _ =>
+                if done == 128 {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.on_put("/upload/session/chunked1", 200u16, final_json.clone())
+                }
+            })?
+            assert up.file.id == "big1"
+            assert up.local_size == 160
+            assert up.local_mod_ns == expected_st.modified.ns
+            assert up.local_inode == expected_st.inode
+            assert up.local_md5 == expected_md5
+            // 1 init POST + 3 PUT chunks (64 + 64 + 32 = 160)
+            assert http.ClientStubCtrl.request_count() == 4u64
+        }
+    }
+}
+
+test "chunked upload rejects remote MD5 mismatch and mid-upload TOCTOU file growth" {
+    provide { std.sys.Host } {
+        provide {
+            std.tasks.Tasks.Deterministic,
+            std.tasks.SimClock,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let fpath = std.path.join(dir.path(), "race.bin")
+            let data: Vec<u8> = Vec.with_capacity(140u64)
+            let i: u64 = 0u64
+            while i < 140u64 {
+                data.push(65u8)
+                i += 1u64
+            }
+            std.sys.Fs.write(fpath, data.clone())?
+            let good_md5 = paths.md5_hex_bytes(data)
+
+            // 1. MD5 mismatch on chunked upload must fail.
+            let init_h1 = http.ClientHeaders.new()
+            init_h1.append("Location", "https://www.googleapis.com/upload/session/md5bad")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_h1,
+                [],
+            ))
+            http.ClientStubCtrl.on_put("/upload/session/md5bad", 308u16, "")
+            let client = make_stub_client()
+            defer DriveClient.close(move client)
+
+            let md5_err = try {
+                let _ = client.upload_resumable_chunked(false, "", "race.bin", "root", 0, fpath, 64u64, { done, _ =>
+                    if done == 128 {
+                        http.ClientStubCtrl.clear_routes()
+                        http.ClientStubCtrl.on_put("/upload/session/md5bad", 200u16, "{\"id\":\"r1\",\"name\":\"race.bin\",\"md5Checksum\":\"00000000000000000000000000000000\",\"size\":\"140\",\"version\":\"1\",\"trashed\":false}")
+                    }
+                })?
+                ""
+            } catch {
+                e => e.message,
+            }
+            assert md5_err.contains("MD5 mismatch")
+
+            // 2. Mid-upload file growth on the same open inode must be caught by post-upload fstat.
+            http.ClientStubCtrl.clear_routes()
+            let init_h2 = http.ClientHeaders.new()
+            init_h2.append("Location", "https://www.googleapis.com/upload/session/toctou")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_h2,
+                [],
+            ))
+            http.ClientStubCtrl.on_put("/upload/session/toctou", 308u16, "")
+            let ok_json = "{\"id\":\"r2\",\"name\":\"race.bin\",\"md5Checksum\":\"${good_md5}\",\"size\":\"140\",\"version\":\"1\",\"trashed\":false}"
+
+            let toctou_err = try {
+                let _ = client.upload_resumable_chunked(false, "", "race.bin", "root", 0, fpath, 64u64, { done, _ =>
+                    if done == 64 {
+                        // Append bytes in-place to the same inode during upload.
+                        let _ = try {
+                            let afd = std.sys.Fs.open(fpath, .Append)?
+                            defer std.sys.Fs.close_quiet(move afd)
+                            std.sys.Fs.write_all(afd, std.bytes.of_str("EXTRA_GROWTH"))?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                    }
+                    if done == 128 {
+                        http.ClientStubCtrl.clear_routes()
+                        http.ClientStubCtrl.on_put("/upload/session/toctou", 200u16, ok_json.clone())
+                    }
+                })?
+                ""
+            } catch {
+                e => e.message,
+            }
+            assert toctou_err.contains("changed during chunked upload")
+        }
+    }
+}
+
+test "upload_resumable rejects symlinks via O_NOFOLLOW before making any HTTP request" {
+    provide { std.sys.Host } {
+        provide {
+            std.tasks.Tasks.Deterministic,
+            std.tasks.SimClock,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let target = std.path.join(dir.path(), "real.txt")
+            let link = std.path.join(dir.path(), "sym.txt")
+            std.sys.Fs.write(target, std.bytes.of_str("secret data"))?
+            std.sys.Fs.symlink(target, link)?
+
+            let client = make_stub_client()
+            defer DriveClient.close(move client)
+            let failed = try {
+                let _ = client.upload_resumable(false, "", "sym.txt", "root", 0, link, { _, _ => {} })?
+                false
+            } catch {
+                _ => true,
+            }
+            assert failed
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
     }
 }

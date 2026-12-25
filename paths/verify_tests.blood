@@ -47,3 +47,57 @@ test "clean_rel, base_name, dir_name, split_ext, url_encode" {
     assert eq_ascii_ci("AbCd12", "abcd12")
     assert url_encode("trashed = false") == "trashed%20%3D%20false"
 }
+
+test "ensure_private_dir enforces 0700 and write_text_atomic writes atomically with 0600" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // 1. New private dir is created with mode 0700.
+        let priv_dir = std.path.join(dir.path(), "private")
+        ensure_private_dir(priv_dir)?
+        let dst = std.sys.Fs.stat(priv_dir)?
+        assert dst.kind is .Dir
+        assert (dst.mode & 0x1ffu16) == 0x1c0u16 // 0700
+
+        // 2. Existing loose 0755 dir is tightened to 0700 by ensure_private_dir_strict.
+        let loose_dir = std.path.join(dir.path(), "loose")
+        std.sys.Fs.create_dir_mode(loose_dir, 493u32)? // 0755
+        ensure_private_dir_strict(loose_dir)?
+        let lst = std.sys.Fs.stat(loose_dir)?
+        assert (lst.mode & 0x1ffu16) == 0x1c0u16 // 0700
+
+        // 3. ensure_private_dir rejects an existing regular file path.
+        let file_path = std.path.join(priv_dir, "secret.json")
+        write_text_atomic(file_path, "{\"v\":1}\n")?
+        let not_dir_failed = try {
+            ensure_private_dir(file_path)?
+            false
+        } catch {
+            e => e.kind is .NotDir,
+        }
+        assert not_dir_failed
+
+        // 4. write_text_atomic creates file with 0600 and leaves no leftover temp files.
+        let st1 = std.sys.Fs.stat(file_path)?
+        assert (st1.mode & 0x1ffu16) == 0x180u16 // 0600
+        assert std.sys.Fs.read_text(file_path)? == "{\"v\":1}\n"
+        let ents1 = std.sys.Fs.list(priv_dir)?
+        assert ents1.len() == 1u64
+
+        // 5. Overwriting via write_text_atomic atomically replaces the inode and enforces 0600.
+        let fd_loose = std.os.open(file_path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?
+        let raw_loose = std.os.into_raw(move fd_loose)
+        std.os.fchmod(raw_loose, 420u32)? // 0644
+        std.os.close_quiet(std.os.from_raw(raw_loose))
+        assert (std.sys.Fs.stat(file_path)?.mode & 0x1ffu16) == 0x1a4u16 // 0644
+
+        write_text_atomic(file_path, "{\"v\":2}\n")?
+        let st2 = std.sys.Fs.stat(file_path)?
+        assert (st2.mode & 0x1ffu16) == 0x180u16 // 0600
+        assert st2.inode != st1.inode // Atomic rename replaces inode rather than truncating in-place.
+        assert std.sys.Fs.read_text(file_path)? == "{\"v\":2}\n"
+        let ents2 = std.sys.Fs.list(priv_dir)?
+        assert ents2.len() == 1u64
+    }
+}

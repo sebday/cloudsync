@@ -798,6 +798,87 @@ pub fn write_rclone_token(conf_path: str, remote_name: str, token_json: str) nee
     paths.write_text_atomic(conf_path, out)?
 }
 
+priv fn sanitize_ini_value(raw: str) -> str {
+    raw.replace("\r", "").replace("\n", "").trim()
+}
+
+/// Writes or updates a `[remote_name]` Google Drive section in `rclone.conf` (0600 atomic write),
+/// storing `client_id` and `client_secret` in the private config file so they never appear on `rclone` argv.
+/// Preserves all sibling sections and any existing `token` key in `[remote_name]`.
+pub fn write_rclone_drive_section(
+    conf_path: str,
+    remote_name: str,
+    client_id: str,
+    client_secret: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean_remote = sanitize_ini_value(remote_name)
+    if clean_remote.len() == 0u64 || clean_remote.contains("[") || clean_remote.contains("]") {
+        fail std.sys.IoError { kind: .Invalid, path: conf_path.clone() }
+    }
+    let clean_cid = sanitize_ini_value(client_id)
+    let clean_csec = sanitize_ini_value(client_secret)
+    let text = std.sys.Fs.read_text(conf_path) ?? ""
+    let want = "[${clean_remote}]"
+    let existing_token = ""
+    let kept: Vec<str> = []
+    let in_sec = false
+    for raw_v in text.lines() {
+        let line = raw_v.trim()
+        if line.starts_with("[") && line.ends_with("]") {
+            if line == want {
+                in_sec = true
+                continue
+            } else {
+                in_sec = false
+            }
+        }
+        if in_sec {
+            let eq = try {
+                line.find("=")?
+            } catch {
+                std.NotFound => 0u64,
+            }
+            if eq > 0u64 && line[0..eq].trim() == "token" {
+                existing_token = line[eq + 1u64..line.len()].trim()
+            }
+            continue
+        }
+        kept.push(raw_v.clone())
+    }
+    while kept.len() > 0u64 && kept[kept.len() - 1u64].trim().len() == 0u64 {
+        let _ = kept.pop() ?? ""
+    }
+    if kept.len() > 0u64 {
+        kept.push("")
+    }
+    kept.push(want)
+    kept.push("type = drive")
+    kept.push("scope = drive")
+    if clean_cid.len() > 0u64 {
+        kept.push("client_id = ${clean_cid}")
+    }
+    if clean_csec.len() > 0u64 {
+        kept.push("client_secret = ${clean_csec}")
+    }
+    if existing_token.len() > 0u64 {
+        kept.push("token = ${existing_token}")
+    }
+    let out = ""
+    for l in kept {
+        out.push(l)
+        out.push("\n")
+    }
+    paths.write_text_atomic(conf_path, out)?
+}
+
+pub fn rclone_connect_args(conf_path: str, remote_name: str) -> Vec<str> {
+    [
+        "--config", conf_path.clone(),
+        "config", "update", remote_name.clone(),
+        "scope", "drive",
+    ]
+}
+
 pub fn list_rclone_remotes(conf_path: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let text = std.sys.Fs.read_text(conf_path) ?? ""

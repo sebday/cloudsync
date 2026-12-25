@@ -54,3 +54,48 @@ test "drive_ignored, relocated folder mapping, and abuse error matching" {
     assert is_drive_abuse_error("File identified as malware or spam")
     assert !is_drive_abuse_error("drive API 404: not found")
 }
+
+test "write_rclone_drive_section stores client_secret in 0600 rclone.conf and rclone_connect_args never exposes secrets on argv" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let conf = std.path.join(dir.path(), "rclone.conf")
+        let initial = "[gdrive-work]\ntype = drive\ntoken = {\"access_token\":\"keep\"}\n\n[gdrive-home]\ntype = drive\ntoken = {\"access_token\":\"existing-tok\"}\n"
+        paths.write_text_atomic(conf, initial)?
+
+        write_rclone_drive_section(conf, "gdrive-home", "my-cid\nignored", "super-secret-xyz\r\n")?
+        let st = std.sys.Fs.stat(conf)?
+        assert (st.mode & 0x1ffu16) == 0x180u16 // 0600
+
+        match read_rclone_section(conf, "gdrive-home") {
+            .Some(s) => {
+                assert s.client_id == "my-cidignored"
+                assert s.client_secret == "super-secret-xyz"
+                assert s.token_json == "{\"access_token\":\"existing-tok\"}"
+            },
+            .None => assert false,
+        }
+        match read_rclone_section(conf, "gdrive-work") {
+            .Some(s) => assert s.token_json == "{\"access_token\":\"keep\"}",
+            .None => assert false,
+        }
+
+        // Reject invalid INI section names.
+        let bad_remote = try {
+            write_rclone_drive_section(conf, "bad[sec]", "cid", "sec")?
+            false
+        } catch {
+            e => e.kind is .Invalid,
+        }
+        assert bad_remote
+
+        // rclone_connect_args must never pass client_secret or client_id on argv.
+        let args = rclone_connect_args(conf, "gdrive-home")
+        for a in args {
+            assert !a.contains("client_secret")
+            assert !a.contains("super-secret-xyz")
+        }
+        assert args.len() == 7u64
+        assert args[2u64] == "config" && args[3u64] == "update" && args[4u64] == "gdrive-home"
+    }
+}

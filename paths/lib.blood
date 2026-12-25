@@ -200,9 +200,80 @@ pub fn expand_home(raw: str) -> str needs { std.sys.Env } {
 }
 
 pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !(std.sys.Fs.exists(path) ?? false) {
-        std.sys.Fs.make_dir_all(path)?
+    let st_opt = try {
+        Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail e
+            }
+        },
     }
+    match st_opt {
+        .Some(st) => {
+            if !(st.kind is .Dir) {
+                fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+            }
+            return
+        },
+        .None => {},
+    }
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound => "",
+    }
+    if parent.len() > 0u64 && parent != path {
+        if !(std.sys.Fs.exists(parent) ?? false) {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+    } catch {
+        e => {
+            if e.kind is .Exists {
+                let st2 = std.sys.Fs.stat(path)?
+                if !(st2.kind is .Dir) {
+                    fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+                }
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
+priv fn open_temp_file_0600(parent: str, base: str, target_path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(base)
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let name = ".evosync-tmp-"
+        std.text.push_i64(mut name, pid.to_i64())
+        name.push("-")
+        std.text.push_u64(mut name, seed ^ attempt)
+        let cand = if parent.len() > 0u64 { std.path.join(parent, name) } else { name }
+        let res = try {
+            Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cand), .CreateNew, 384u32)?)
+        } catch {
+            e => {
+                if e.kind is .Exists {
+                    Option<std.os.Fd>.None
+                } else {
+                    fail e
+                }
+            },
+        }
+        match move res {
+            .Some(fd) => return (cand, move fd),
+            .None => {
+                attempt += 1u64
+            },
+        }
+    }
+    fail std.sys.IoError { kind: .Exists, path: target_path.clone() }
 }
 
 pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -220,7 +291,44 @@ pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.
         bytes.push(text.byte(i))
         i += 1u64
     }
-    std.sys.Fs.write(path, bytes)?
+    let (tmp_path, fd) = open_temp_file_0600(parent, base_name(path), path)?
+    let write_err = try {
+        if bytes.len() > 0u64 {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.sync(fd, .Ordered)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option.Some(e),
+    }
+    let close_err = try {
+        std.sys.Fs.close(move fd)?
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option.Some(e),
+    }
+    match write_err {
+        .Some(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { _ => false }
+            fail e
+        },
+        .None => {},
+    }
+    match close_err {
+        .Some(e) => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { _ => false }
+            fail e
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { _ => false }
+            fail e
+        },
+    }
 }
 
 pub fn write_json_atomic(path: str, val: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -508,23 +616,64 @@ pub fn bisync_running() -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-pub fn set_file_mtime_ns(path: str, mod_ns: i64) needs { std.os.Libc } {
+pub fn set_file_mtime_ns(path: str, mod_ns: i64) needs { std.sys.Fs } {
     if mod_ns <= 0 {
         return
     }
-    let sec = mod_ns / 1000000000
-    let rem = mod_ns % 1000000000
-    let nsec = if rem < 0 { 0 } else { rem }
-    let times = std.os.FileTimes {
-        access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_OMIT },
-        modified: std.os.Timespec { sec: sec, nsec: nsec },
-    }
     let _ = try {
-        std.os.utimens(path, times, 0i32)?
+        std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: std.time.Timestamp { ns: mod_ns } })?
         true
     } catch {
-        std.os.Errno { .. } => false,
+        std.sys.IoError { .. } => false,
     }
+}
+
+pub fn chmod_0700(path: str) needs { std.os.Libc } {
+    let fd_opt = try {
+        Option.Some(std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?)
+    } catch {
+        std.os.Errno { .. } => Option<std.os.Fd>.None,
+    }
+    match move fd_opt {
+        .Some(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let _ = try {
+                std.os.fchmod(raw, 448u32)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            std.os.close_quiet(std.os.from_raw(raw))
+        },
+        .None => {},
+    }
+}
+
+pub fn chmod_0600(path: str) needs { std.os.Libc } {
+    let nofollow: i32 = if std.os.linux() { 131072i32 } else { 256i32 }
+    let fd_opt = try {
+        Option.Some(std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC | nofollow, 0u32)?)
+    } catch {
+        std.os.Errno { .. } => Option<std.os.Fd>.None,
+    }
+    match move fd_opt {
+        .Some(fd) => {
+            let raw = std.os.into_raw(move fd)
+            let _ = try {
+                std.os.fchmod(raw, 384u32)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            std.os.close_quiet(std.os.from_raw(raw))
+        },
+        .None => {},
+    }
+}
+
+pub fn ensure_private_dir_strict(path: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    ensure_private_dir(path)?
+    chmod_0700(path)
 }
 
 pub fn send_term(pid: i64) -> bool needs { std.sys.Process } {
