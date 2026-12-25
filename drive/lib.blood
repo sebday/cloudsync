@@ -130,6 +130,18 @@ pub fn DriveClient.token_shared(c: DriveClient) -> std.sync.Shared<std.sync.Mute
     std.sync.Shared.share(c.token_mu)
 }
 
+pub fn DriveClient.from_parts(
+    move token_mu: std.sync.Shared<std.sync.Mutex<TokenBox>>,
+    move refresh_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    move rate_mu: std.sync.Shared<std.sync.Mutex<RateBucket>>,
+) -> DriveClient {
+    DriveClient {
+        token_mu: move token_mu,
+        refresh_mu: move refresh_mu,
+        rate_mu: move rate_mu,
+    }
+}
+
 pub fn DriveClient.from_shared(move mu: std.sync.Shared<std.sync.Mutex<TokenBox>>) -> DriveClient {
     DriveClient {
         token_mu: move mu,

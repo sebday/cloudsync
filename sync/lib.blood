@@ -1007,11 +1007,11 @@ priv fn run_download_pool(
         let w: u64 = 0u64
         while w < workers {
             let t = fork {
-                let wc = drive.DriveClient {
-                    token_mu: std.sync.Shared.share(tok_mu),
-                    refresh_mu: std.sync.Shared.share(ref_mu),
-                    rate_mu: std.sync.Shared.share(rate_mu),
-                }
+                let wc = drive.DriveClient.from_parts(
+                    move std.sync.Shared.share(tok_mu),
+                    move std.sync.Shared.share(ref_mu),
+                    move std.sync.Shared.share(rate_mu),
+                )
                 let wp = std.sync.Shared.share(prog)
                 loop {
                     let job = try {
@@ -1177,11 +1177,11 @@ priv fn run_upload_pool(
         let w: u64 = 0u64
         while w < workers {
             let t = fork {
-                let wc = drive.DriveClient {
-                    token_mu: std.sync.Shared.share(tok_mu),
-                    refresh_mu: std.sync.Shared.share(ref_mu),
-                    rate_mu: std.sync.Shared.share(rate_mu),
-                }
+                let wc = drive.DriveClient.from_parts(
+                    move std.sync.Shared.share(tok_mu),
+                    move std.sync.Shared.share(ref_mu),
+                    move std.sync.Shared.share(rate_mu),
+                )
                 let wp = std.sync.Shared.share(prog)
                 loop {
                     let job = try {
@@ -2146,8 +2146,8 @@ priv fn sync_drive_incremental(
         if pending_rm_dirs.len() > 0u64 {
             sort_paths_deepest_first(mut pending_rm_dirs)
             for pair_d in pending_rm_dirs {
-                let drel = pair_d.0
-                let dfull = pair_d.1
+                let drel = pair_d.0.clone()
+                let dfull = pair_d.1.clone()
                 let removed = try {
                     std.sys.Fs.remove(dfull)?
                     true

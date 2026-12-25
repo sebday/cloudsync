@@ -101,3 +101,58 @@ test "ensure_private_dir enforces 0700 and write_text_atomic writes atomically w
         assert ents2.len() == 1u64
     }
 }
+
+test "monotonic mono_ns and saturating elapsed_ns never underflow on backward timestamps" {
+    assert elapsed_ns(1000u64, 400u64) == 600u64
+    assert elapsed_ns(400u64, 400u64) == 0u64
+    assert elapsed_ns(400u64, 1000u64) == 0u64
+    assert elapsed_ns(0u64, 18446744073709551615u64) == 0u64
+
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let t0 = mono_ns()
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let t1 = mono_ns()
+        assert elapsed_ns(t1, t0) == 1500000000u64
+        assert elapsed_ns(t0, t1) == 0u64
+    }
+}
+
+test "FileLock enforces exclusive non-blocking lock with 0600 mode" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lpath = std.path.join(dir.path(), "evosync.lock")
+
+        {
+            let lk1_opt = FileLock.try_acquire(lpath.clone())?
+            let lk1 = match move lk1_opt {
+                .Some(l) => move l,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            defer FileLock.release(move lk1)
+            let st = std.sys.Fs.stat(lpath.clone())?
+            assert (st.mode & 0x1ffu16) == 0x180u16 // 0600
+
+            // Second non-blocking acquisition while held must return .None.
+            let lk2_opt = FileLock.try_acquire(lpath.clone())?
+            match move lk2_opt {
+                .Some(l2) => {
+                    FileLock.release(move l2)
+                    assert false
+                },
+                .None => {},
+            }
+        }
+
+        // After release, re-acquisition succeeds (and lockfile is preserved, never unlinked).
+        let lk3_opt = FileLock.try_acquire(lpath)?
+        match move lk3_opt {
+            .Some(l3) => FileLock.release(move l3),
+            .None => assert false,
+        }
+    }
+}

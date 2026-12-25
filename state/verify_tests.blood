@@ -101,3 +101,90 @@ test "drive.db delta-save, totals, reset, and events ring cap" {
         }
     }
 }
+
+test "drive.db PRAGMA user_version migration upgrades legacy v0 DB without data loss and enforces 0600 + high u64 inodes" {
+    // Lossless u64 <-> i64 bit-preserving round-trip including values >= 2^63.
+    let vals: Vec<u64> = [
+        0u64,
+        1u64,
+        42u64,
+        9223372036854775807u64,  // i64::MAX
+        9223372036854775808u64,  // 2^63 (high bit set)
+        13835058055282163713u64, // 0xc000_0000_0000_0001
+        18446744073709551615u64, // u64::MAX
+    ]
+    for v in vals {
+        assert sql_i64_to_u64(u64_to_sql_i64(v)) == v
+    }
+
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", dir.path())
+            let db_path = paths.drive_db_file()
+
+            // Create a legacy v0 schema WITHOUT `local_dev` column and user_version = 0.
+            {
+                let legacy_db = bsqlite.Database.open_rw(db_path.clone())?
+                defer bsqlite.Database.close(move legacy_db)
+                let _ = legacy_db.exec("CREATE TABLE pairs (pair_id TEXT PRIMARY KEY, root_id TEXT NOT NULL DEFAULT '', change_token TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);")?
+                let _ = legacy_db.exec("CREATE TABLE items (pair_id TEXT NOT NULL, id TEXT NOT NULL, parent_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', rel_path TEXT NOT NULL DEFAULT '', is_dir INTEGER NOT NULL DEFAULT 0, mime_type TEXT NOT NULL DEFAULT '', remote_version INTEGER NOT NULL DEFAULT 0, head_rev_id TEXT NOT NULL DEFAULT '', remote_md5 TEXT NOT NULL DEFAULT '', remote_size INTEGER NOT NULL DEFAULT 0, remote_mod_ns INTEGER NOT NULL DEFAULT 0, local_size INTEGER NOT NULL DEFAULT 0, local_mod_ns INTEGER NOT NULL DEFAULT 0, local_inode INTEGER NOT NULL DEFAULT 0, synced_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (pair_id, id));")?
+                let _ = legacy_db.exec("INSERT INTO pairs (pair_id, root_id, change_token, updated_at) VALUES ('legacy', 'root0', 'tok0', 100);")?
+                let _ = legacy_db.exec("INSERT INTO items (pair_id, id, parent_id, name, rel_path, is_dir, local_size, local_inode) VALUES ('legacy', 'old1', 'root0', 'keep.txt', 'keep.txt', 0, 777, 12345);")?
+                let _ = legacy_db.exec("PRAGMA user_version = 0;")?
+            }
+
+            // Open via DriveDb: must migrate cleanly without losing 'old1', set user_version = 2, and chmod 0600.
+            let db = DriveDb.open()?
+            defer DriveDb.close(move db)
+
+            let st_file = std.sys.Fs.stat(db_path.clone())?
+            assert (st_file.mode & 0x1ffu16) == 0x180u16 // 0600
+
+            let loaded = db.load_state("legacy")?
+            assert loaded.root_id == "root0"
+            assert loaded.change_token == "tok0"
+            match loaded.items.get_view("old1") {
+                .Some(it) => {
+                    assert it.rel_path == "keep.txt"
+                    assert it.local_size == 777
+                    assert it.local_inode == 12345u64
+                    assert it.local_dev == 0u64
+                },
+                .None => assert false,
+            }
+
+            // Persist a high-bit (>= 2^63) inode and local_dev via prepared-statement save_state and verify lossless round-trip.
+            let high_ino: u64 = 18446744073709551610u64 // u64::MAX - 5
+            let high_dev: u64 = 9223372036854775809u64  // 2^63 + 1
+            loaded.put("hi1", DriveItem {
+                id: "hi1",
+                parent_id: "root0",
+                name: "hi.bin",
+                rel_path: "hi.bin",
+                is_dir: false,
+                mime_type: "application/octet-stream",
+                remote_version: 1,
+                head_rev_id: "h1",
+                remote_md5: "abc",
+                remote_size: 16,
+                remote_mod_ns: 1000,
+                local_size: 16,
+                local_mod_ns: 1000,
+                local_inode: high_ino,
+                local_dev: high_dev,
+                synced_at: 200,
+            })
+            db.save_state(mut loaded)?
+
+            match db.load_item_by_id("legacy", "hi1")? {
+                .Some(hi) => {
+                    assert hi.local_inode == high_ino
+                    assert hi.local_dev == high_dev
+                },
+                .None => assert false,
+            }
+        }
+    }
+}

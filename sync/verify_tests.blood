@@ -7,10 +7,11 @@ namespace sync
 /// - Delete cap (> MAX_DEL) aborts with zero trashed files.
 @derive(Eq, Ord, Hash, Copy)
 priv struct SyncModelState {
-    local_ver: u8,    // 0 = missing, 1..=3 = version
-    remote_ver: u8,   // 0 = trashed, 1..=3 = version
-    tracked_ver: u8,  // 0 = untracked, 1..=3 = last synced version
+    local_ver: u8,          // 0 = missing, 1..=3 = version
+    remote_ver: u8,         // 0 = trashed, 1..=3 = version
+    tracked_ver: u8,        // 0 = untracked, 1..=3 = last synced version
     conflicts: u8,
+    just_synced: bool,
     data_lost: bool,
 }
 
@@ -40,7 +41,14 @@ impl verify.Named<SyncModelAct> for TwoWayModel {
 
 impl verify.Model<SyncModelState, SyncModelAct> for TwoWayModel {
     fn init(_m: Self, mut out: Vec<SyncModelState>) {
-        out.push(SyncModelState { local_ver: 1u8, remote_ver: 1u8, tracked_ver: 1u8, conflicts: 0u8, data_lost: false })
+        out.push(SyncModelState {
+            local_ver: 1u8,
+            remote_ver: 1u8,
+            tracked_ver: 1u8,
+            conflicts: 0u8,
+            just_synced: true,
+            data_lost: false,
+        })
     }
 
     fn actions(_m: Self, s: SyncModelState, mut out: Vec<SyncModelAct>) {
@@ -55,47 +63,65 @@ impl verify.Model<SyncModelState, SyncModelAct> for TwoWayModel {
         match a {
             SyncModelAct.LocalEdit => {
                 let next = if s.local_ver < 3u8 { s.local_ver + 1u8 } else { 3u8 }
-                .Some(SyncModelState { local_ver: next, ..s })
+                .Some(SyncModelState { local_ver: next, just_synced: false, ..s })
             },
             SyncModelAct.RemoteEdit => {
                 let next = if s.remote_ver < 3u8 { s.remote_ver + 1u8 } else { 3u8 }
-                .Some(SyncModelState { remote_ver: next, ..s })
+                .Some(SyncModelState { remote_ver: next, just_synced: false, ..s })
             },
-            SyncModelAct.LocalDelete => .Some(SyncModelState { local_ver: 0u8, ..s }),
-            SyncModelAct.RemoteDelete => .Some(SyncModelState { remote_ver: 0u8, ..s }),
+            SyncModelAct.LocalDelete => .Some(SyncModelState { local_ver: 0u8, just_synced: false, ..s }),
+            SyncModelAct.RemoteDelete => .Some(SyncModelState { remote_ver: 0u8, just_synced: false, ..s }),
             SyncModelAct.SyncPass => {
                 let local_dirty = s.local_ver != 0u8 && s.local_ver != s.tracked_ver
                 let remote_changed = s.remote_ver != s.tracked_ver
+                let remote_edit = s.remote_ver != 0u8 && remote_changed
+                let next_local: u8 = s.local_ver
+                let next_remote: u8 = s.remote_ver
+                let next_tracked: u8 = s.tracked_ver
+                let next_conflicts: u8 = s.conflicts
+                let preserved_conflict = false
                 if s.remote_ver == 0u8 {
-                    // Remote deleted
                     if local_dirty {
-                        // Preserve local edit by re-uploading
-                        .Some(SyncModelState { remote_ver: s.local_ver, tracked_ver: s.local_ver, ..s })
+                        next_remote = s.local_ver
+                        next_tracked = s.local_ver
                     } else {
-                        .Some(SyncModelState { local_ver: 0u8, tracked_ver: 0u8, ..s })
+                        next_local = 0u8
+                        next_tracked = 0u8
                     }
                 } else if s.local_ver == 0u8 {
-                    // Local deleted
                     if remote_changed {
-                        // Delete-vs-remote-edit race: re-download remote winner
-                        .Some(SyncModelState { local_ver: s.remote_ver, tracked_ver: s.remote_ver, ..s })
+                        next_local = s.remote_ver
+                        next_tracked = s.remote_ver
                     } else {
-                        // Safe trash
-                        .Some(SyncModelState { remote_ver: 0u8, tracked_ver: 0u8, ..s })
+                        next_remote = 0u8
+                        next_tracked = 0u8
                     }
                 } else if local_dirty && remote_changed {
-                    // True conflict: preserve local copy + adopt remote winner
-                    let c = if s.conflicts < 3u8 { s.conflicts + 1u8 } else { 3u8 }
-                    .Some(SyncModelState { local_ver: s.remote_ver, tracked_ver: s.remote_ver, conflicts: c, ..s })
+                    next_conflicts = if s.conflicts < 3u8 { s.conflicts + 1u8 } else { 3u8 }
+                    next_local = s.remote_ver
+                    next_tracked = s.remote_ver
+                    preserved_conflict = true
                 } else if remote_changed {
-                    // Clean download
-                    .Some(SyncModelState { local_ver: s.remote_ver, tracked_ver: s.remote_ver, ..s })
+                    next_local = s.remote_ver
+                    next_tracked = s.remote_ver
                 } else if local_dirty {
-                    // Clean upload
-                    .Some(SyncModelState { remote_ver: s.local_ver, tracked_ver: s.local_ver, ..s })
-                } else {
-                    .Some(s)
+                    next_remote = s.local_ver
+                    next_tracked = s.local_ver
                 }
+                // Non-vacuous data-loss detector:
+                // - A dirty local edit must either survive as the converged version OR be preserved as a conflict copy.
+                // - A dirty remote edit must survive as the converged version.
+                let lost_local_edit = local_dirty && next_local != s.local_ver && next_remote != s.local_ver && !preserved_conflict
+                let lost_remote_edit = remote_edit && next_local != s.remote_ver && next_remote != s.remote_ver
+                let lost = s.data_lost || lost_local_edit || lost_remote_edit
+                .Some(SyncModelState {
+                    local_ver: next_local,
+                    remote_ver: next_remote,
+                    tracked_ver: next_tracked,
+                    conflicts: next_conflicts,
+                    just_synced: true,
+                    data_lost: lost,
+                })
             },
         }
     }
@@ -103,6 +129,9 @@ impl verify.Model<SyncModelState, SyncModelAct> for TwoWayModel {
     fn check(_m: Self, s: SyncModelState, mut broken: Vec<verify.FailureId>) {
         if s.data_lost {
             broken.push(verify.FailureId.invariant("no_data_loss", verify.FailureKind.Custom("lost")))
+        }
+        if s.just_synced && (s.local_ver != s.remote_ver || s.remote_ver != s.tracked_ver) {
+            broken.push(verify.FailureId.invariant("post_sync_converged", verify.FailureKind.Custom("diverged")))
         }
     }
 }
@@ -343,6 +372,7 @@ test "targeted sync bails out to incremental reconcile on missing dirty_rels for
                 local_size: 14,
                 local_mod_ns: st_before.modified.ns,
                 local_inode: st_before.inode,
+                local_dev: st_before.dev,
                 synced_at: 1700000000,
             })
             state.save_drive_state(mut dst)?
@@ -603,6 +633,220 @@ test "incremental delete never falls through to trash_file when get_file_meta fa
             // Item must still be tracked in drive.db.
             let still = state.load_drive_item_by_id("testpair", "fileDel")?
             assert still is .Some(_)
+        }
+    }
+}
+
+test "abs_i64 handles i64::MIN and non-ASCII text.lower + suffix_dup_path never trap" {
+    assert abs_i64(std.i64.MIN) == std.i64.MAX
+    assert abs_i64(-42) == 42
+    assert abs_i64(42) == 42
+    assert std.text.lower("CAFÉ-ΔRIVE") == "café-δrive"
+    // Multi-byte UTF-8 file_id where byte 6 lands inside a 3-byte codepoint must not trap.
+    let dup = suffix_dup_path("Docs/file.txt", "αβγδεζ")
+    assert dup.starts_with("Docs/file (dup ") && dup.ends_with(").txt")
+}
+
+test "dev+inode move detection blocks cross-device collisions and excludes multi-hardlink inodes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(local_root)?
+
+        // Create a file on local_root and record it in drive.db with the SAME inode but a DIFFERENT local_dev.
+        let new_file = std.path.join(local_root, "unrelated.txt")
+        std.sys.Fs.write(new_file, std.bytes.of_str("new file content"))?
+        let st_new = std.sys.Fs.lstat(new_file)?
+        let md5_old = paths.md5_hex_bytes(std.bytes.of_str("old file"))
+        let md5_new = paths.md5_hex_bytes(std.bytes.of_str("new file content"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("fileX", state.DriveItem {
+                id: "fileX",
+                parent_id: "root1",
+                name: "old.txt",
+                rel_path: "old.txt",
+                is_dir: false,
+                mime_type: "text/plain",
+                remote_version: 1,
+                head_rev_id: "r1",
+                remote_md5: md5_old.clone(),
+                remote_size: 8,
+                remote_mod_ns: 1700000000000000000,
+                local_size: 8,
+                local_mod_ns: 1700000000000000000,
+                local_inode: st_new.inode,
+                local_dev: st_new.dev + 9999u64, // DIFFERENT device!
+                synced_at: 1700000000,
+            })
+            state.save_drive_state(mut dst)?
+
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, "{\"changes\":[],\"newStartPageToken\":\"tok2\"}")
+            // Because dev differs, old.txt is treated as deleted (NOT moved to unrelated.txt).
+            http.ClientStubCtrl.on_get(
+                "/drive/v3/files/fileX",
+                200u16,
+                "{\"id\":\"fileX\",\"name\":\"old.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_old}\",\"size\":\"8\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"r1\",\"trashed\":false}",
+            )
+            http.ClientStubCtrl.on_patch("/drive/v3/files/fileX", 200u16, "{\"id\":\"fileX\",\"trashed\":true}")
+            let init_h = http.ClientHeaders.new()
+            init_h.append("Location", "https://www.googleapis.com/upload/session/upnew")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_h,
+                [],
+            ))
+            http.ClientStubCtrl.on_put(
+                "/upload/session/upnew",
+                200u16,
+                "{\"id\":\"fileNew\",\"name\":\"unrelated.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_new}\",\"size\":\"16\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"rn1\",\"trashed\":false}",
+            )
+
+            let pair = make_test_pair(local_root, Map.new(), [])
+            let cfg = config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer drive.DriveClient.close(move client)
+            let stats = sync_drive_pair(client, cfg, pair, SyncOptions.default("testhost"), false)?
+            assert stats.moved == 0
+            assert stats.trashed == 1
+            assert stats.uploaded == 1
+        }
+    }
+}
+
+test "incremental sync skips slash Drive names, preserves dup suffix, removes zombie deleted folders, and protects move destination conflicts" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state_dir = std.path.join(dir.path(), "state")
+        let local_root = std.path.join(dir.path(), "local")
+        let zombie_dir = std.path.join(local_root, "ZombieDir")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(zombie_dir)?
+
+        // Seed existing files: ZombieDir/child.txt (remotely deleted with its parent), first.txt (dup owner), src.txt & dst.txt (rename conflict).
+        let child_path = std.path.join(zombie_dir, "child.txt")
+        let first_path = std.path.join(local_root, "dup.txt")
+        let src_path = std.path.join(local_root, "src.txt")
+        let dst_path = std.path.join(local_root, "dst.txt")
+        std.sys.Fs.write(child_path, std.bytes.of_str("child"))?
+        std.sys.Fs.write(first_path, std.bytes.of_str("first"))?
+        std.sys.Fs.write(src_path, std.bytes.of_str("from src"))?
+        std.sys.Fs.write(dst_path, std.bytes.of_str("existing local dst"))?
+        let st_child = std.sys.Fs.lstat(child_path)?
+        let st_first = std.sys.Fs.lstat(first_path)?
+        let st_src = std.sys.Fs.lstat(src_path)?
+
+        let md5_child = paths.md5_hex_bytes(std.bytes.of_str("child"))
+        let md5_first = paths.md5_hex_bytes(std.bytes.of_str("first"))
+        let md5_src = paths.md5_hex_bytes(std.bytes.of_str("from src"))
+        let md5_dup2 = paths.md5_hex_bytes(std.bytes.of_str("second dup"))
+        let md5_dst_local = paths.md5_hex_bytes(std.bytes.of_str("existing local dst"))
+
+        provide {
+            std.sys.Env.Test,
+            std.tasks.PoolTasks,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            std.sys.Env.Test.set("EVOSYNC_STATE", state_dir)
+            let dst = state.DriveState.empty("testpair")
+            dst.root_id = "root1"
+            dst.change_token = "tok1"
+            dst.put("dirZ", state.DriveItem {
+                id: "dirZ", parent_id: "root1", name: "ZombieDir", rel_path: "ZombieDir",
+                is_dir: true, mime_type: config.DRIVE_FOLDER_MIME, remote_version: 1, head_rev_id: "dz1",
+                remote_md5: "", remote_size: 0, remote_mod_ns: 0, local_size: 0, local_mod_ns: 0,
+                local_inode: 0u64, local_dev: 0u64, synced_at: 100,
+            })
+            dst.put("fileZ", state.DriveItem {
+                id: "fileZ", parent_id: "dirZ", name: "child.txt", rel_path: "ZombieDir/child.txt",
+                is_dir: false, mime_type: "text/plain", remote_version: 1, head_rev_id: "fz1",
+                remote_md5: md5_child, remote_size: 5, remote_mod_ns: st_child.modified.ns,
+                local_size: st_child.len.to_i64(), local_mod_ns: st_child.modified.ns,
+                local_inode: st_child.inode, local_dev: st_child.dev, synced_at: 100,
+            })
+            dst.put("fileDup1", state.DriveItem {
+                id: "fileDup1", parent_id: "root1", name: "dup.txt", rel_path: "dup.txt",
+                is_dir: false, mime_type: "text/plain", remote_version: 1, head_rev_id: "d1",
+                remote_md5: md5_first, remote_size: 5, remote_mod_ns: st_first.modified.ns,
+                local_size: st_first.len.to_i64(), local_mod_ns: st_first.modified.ns,
+                local_inode: st_first.inode, local_dev: st_first.dev, synced_at: 100,
+            })
+            dst.put("fileSrc", state.DriveItem {
+                id: "fileSrc", parent_id: "root1", name: "src.txt", rel_path: "src.txt",
+                is_dir: false, mime_type: "text/plain", remote_version: 1, head_rev_id: "s1",
+                remote_md5: md5_src.clone(), remote_size: 8, remote_mod_ns: st_src.modified.ns,
+                local_size: st_src.len.to_i64(), local_mod_ns: st_src.modified.ns,
+                local_inode: st_src.inode, local_dev: st_src.dev, synced_at: 100,
+            })
+            state.save_drive_state(mut dst)?
+
+            // Change batch contains:
+            // 1. dirZ trashed + fileZ trashed (zombie dir test!)
+            // 2. fileSlash with name "bad/slash.txt" (must be skipped!)
+            // 3. fileDup2 with duplicate name "dup.txt" (must download as "dup (dup fileDu).txt", NOT overwrite dup.txt!)
+            // 4. fileSrc renamed remotely to "dst.txt" where local "dst.txt" already exists (must preserve local dst.txt as conflict copy!)
+            let changes_json = "{\"changes\":[{\"fileId\":\"dirZ\",\"removed\":true},{\"fileId\":\"fileZ\",\"removed\":true},{\"fileId\":\"fileSlash\",\"removed\":false,\"file\":{\"id\":\"fileSlash\",\"name\":\"bad/slash.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"abcd\",\"size\":\"4\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"trashed\":false}},{\"fileId\":\"fileDup2\",\"removed\":false,\"file\":{\"id\":\"fileDup2\",\"name\":\"dup.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_dup2}\",\"size\":\"10\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"trashed\":false}},{\"fileId\":\"fileSrc\",\"removed\":false,\"file\":{\"id\":\"fileSrc\",\"name\":\"dst.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_src}\",\"size\":\"8\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"2\",\"trashed\":false}}],\"newStartPageToken\":\"tok2\"}"
+            http.ClientStubCtrl.on_get("/drive/v3/changes", 200u16, changes_json)
+            http.ClientStubCtrl.add_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Target { target: "/drive/v3/files/fileDup2?alt=media" },
+                200u16,
+                "second dup",
+            ))
+            // Conflict copy of local dst.txt will be uploaded in Step 3 as a new file.
+            let init_h = http.ClientHeaders.new()
+            init_h.append("Location", "https://www.googleapis.com/upload/session/dstconf")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_h,
+                [],
+            ))
+            http.ClientStubCtrl.on_put(
+                "/upload/session/dstconf",
+                200u16,
+                "{\"id\":\"fileConf\",\"name\":\"dst (conflict).txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root1\"],\"md5Checksum\":\"${md5_dst_local}\",\"size\":\"18\",\"modifiedTime\":\"2026-12-24T18:00:00Z\",\"version\":\"1\",\"headRevisionId\":\"c1\",\"trashed\":false}",
+            )
+
+            let pair = make_test_pair(local_root.clone(), Map.new(), [])
+            let cfg = config.default_config()
+            cfg.pairs.push(pair.clone())
+            let client = make_test_drive_client()
+            defer drive.DriveClient.close(move client)
+            let stats = sync_drive_pair(client, cfg, pair, SyncOptions.default("testhost"), false)?
+
+            // 1. ZombieDir AND ZombieDir/child.txt must BOTH be gone from disk!
+            assert !(std.sys.Fs.exists(child_path) ?? false)
+            assert !(std.sys.Fs.exists(zombie_dir) ?? false)
+
+            // 2. Bogus subdir "bad" from "bad/slash.txt" must NOT have been created!
+            assert !(std.sys.Fs.exists(std.path.join(local_root.clone(), "bad")) ?? false)
+
+            // 3. Original "dup.txt" untouched AND duplicate downloaded with (dup ...) suffix!
+            assert std.sys.Fs.read_text(first_path)? == "first"
+            let dup2_path = std.path.join(local_root.clone(), "dup (dup fileDu).txt")
+            assert std.sys.Fs.read_text(dup2_path)? == "second dup"
+
+            // 4. Remote rename to dst.txt moved src.txt -> dst.txt AND preserved local dst.txt as conflict copy!
+            assert std.sys.Fs.read_text(dst_path)? == "from src"
+            assert stats.conflicts == 1
+            assert stats.moved == 1
         }
     }
 }

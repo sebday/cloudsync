@@ -247,3 +247,109 @@ test "upload_resumable rejects symlinks via O_NOFOLLOW before making any HTTP re
         }
     }
 }
+
+test "is_rate_limit_403 and parse_range_committed helpers" {
+    assert is_rate_limit_403(403u16, "{\"error\":{\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}")
+    assert is_rate_limit_403(403u16, "{\"error\":{\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}")
+    assert !is_rate_limit_403(403u16, "{\"error\":{\"errors\":[{\"reason\":\"cannotDownloadAbusiveFile\"}]}}")
+    assert !is_rate_limit_403(403u16, "{\"error\":{\"errors\":[{\"reason\":\"insufficientPermissions\"}]}}")
+    assert !is_rate_limit_403(404u16, "rateLimitExceeded")
+
+    assert parse_range_committed("bytes=0-262143") == .Some(262144u64)
+    assert parse_range_committed("bytes=0-0") == .Some(1u64)
+    assert parse_range_committed("") == .None
+}
+
+test "chunked upload issues Content-Range resume probe on HTTP 503 and OAuth refresh clamps huge expires_in" {
+    provide { std.sys.Host } {
+        provide {
+            std.tasks.Tasks.Deterministic,
+            std.tasks.SimClock,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            let fpath = std.path.join(dir.path(), "retry.bin")
+            let data: Vec<u8> = Vec.with_capacity(128u64)
+            let i: u64 = 0u64
+            while i < 128u64 {
+                data.push(((i * 17u64 + 3u64) & 0xffu64).to_u8())
+                i += 1u64
+            }
+            std.sys.Fs.write(fpath, data.clone())?
+
+            let init_h = http.ClientHeaders.new()
+            init_h.append("Location", "https://www.googleapis.com/upload/session/retry1")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/upload/drive/v3/files" },
+                200u16,
+                move init_h,
+                [],
+            ))
+            let h503 = http.ClientHeaders.new()
+            h503.append("Retry-After", "1")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Put,
+                http.StubMatch.Exact { path: "/upload/session/retry1" },
+                503u16,
+                move h503,
+                std.bytes.of_str("transient"),
+            ))
+
+            let client = make_stub_client()
+            defer DriveClient.close(move client)
+            let failed = try {
+                let _ = client.upload_resumable_chunked(false, "", "retry.bin", "root", 0, fpath, 64u64, { _, _ => {} })?
+                false
+            } catch {
+                e => e.status == 503,
+            }
+            assert failed
+            // Verify a Content-Range: bytes */128 resume probe was issued!
+            let saw_probe = false
+            for r in http.ClientStubCtrl.requests() {
+                match r.headers.get("content-range") {
+                    .Some(cr) => {
+                        if cr == "bytes */128" {
+                            saw_probe = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            assert saw_probe
+
+            // Verify OAuth refresh clamps absurd expires_in without integer_overflow trap.
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post(
+                "/token",
+                200u16,
+                "{\"access_token\":\"fresh-tok\",\"token_type\":\"Bearer\",\"expires_in\":9223372036854775807}",
+            )
+            http.ClientStubCtrl.on_get(
+                "/drive/v3/about",
+                200u16,
+                "{\"user\":{\"emailAddress\":\"clamped@example.com\"},\"storageQuota\":{\"usage\":\"1\",\"limit\":\"10\"}}",
+            )
+            let conf = std.path.join(dir.path(), "rclone.conf")
+            paths.write_text_atomic(conf.clone(), "[gdrive-test]\ntype = drive\ntoken = {\"access_token\":\"expired\"}\n")?
+            let exp_tb = TokenBox {
+                remote: "gdrive-test",
+                conf_path: conf,
+                client_id: "cid",
+                client_secret: "csec",
+                token: config.RcloneToken {
+                    access_token: "",
+                    token_type: "Bearer",
+                    refresh_token: "rtok",
+                    expiry: "2000-01-01T00:00:00Z",
+                },
+            }
+            let exp_client = DriveClient.from_shared(std.sync.Shared.new_mutex(exp_tb))
+            defer DriveClient.close(move exp_client)
+            let ab = exp_client.get_about()?
+            assert ab.email == "clamped@example.com"
+        }
+    }
+}

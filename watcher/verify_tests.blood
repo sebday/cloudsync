@@ -1,0 +1,144 @@
+namespace watcher
+
+priv fn make_pair(id: str, local_dir: str) -> config.Pair {
+    config.Pair {
+        id: id.clone(),
+        name: id.clone(),
+        email: "t@example.com",
+        provider: "Google Drive",
+        remote: "gdrive-test",
+        remote_path: "",
+        local: local_dir.clone(),
+        engine: "drive",
+        exclude: [],
+        folder_locals: Map.new(),
+        needs_resync: false,
+    }
+}
+
+test "watcher: per-pair debounce cap prevents starvation and quiet pairs flush independently" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_a = std.path.join(dir.path(), "pairA")
+        let dir_b = std.path.join(dir.path(), "pairB")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let file_a = std.path.join(dir_a, "noisy.log")
+        let file_b = std.path.join(dir_b, "quiet.txt")
+        std.sys.Fs.write(file_a, std.bytes.of_str("a"))?
+        std.sys.Fs.write(file_b, std.bytes.of_str("b"))?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", dir_a), make_pair("B", dir_b)])
+
+        let t0: u64 = 1000000000000u64 // 1000s monotonic
+        w.process_event(file_a.clone(), watch.Kind.Update, t0)
+        w.process_event(file_b.clone(), watch.Kind.Update, t0)
+
+        // Pair A keeps firing every 1000ms (resetting its 1500ms debounce), while Pair B stays quiet.
+        let t1 = t0 + 1000000000u64
+        w.process_event(file_a.clone(), watch.Kind.Update, t1)
+        assert !w.has_ready_dirty(t1)
+
+        // At t0 + 1600ms, Pair B is ready while Pair A is still debouncing!
+        let t2 = t0 + 1600000000u64
+        assert w.has_ready_dirty(t2)
+        let ready_b = w.take_ready_dirty(t2)
+        assert ready_b.contains("B")
+        assert !ready_b.contains("A")
+        match ready_b.get_view("B") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "quiet.txt",
+            .None => assert false,
+        }
+
+        // Keep hammering Pair A every 1000ms past WATCH_MAX_DEBOUNCE_MS (10s): Pair A MUST still flush at t0 + 10s!
+        let step: u64 = 2u64
+        while step <= 11u64 {
+            let tn = t0 + step * 1000000000u64
+            w.process_event(file_a.clone(), watch.Kind.Update, tn)
+            step += 1u64
+        }
+        let t_cap = t0 + WATCH_MAX_DEBOUNCE_MS * 1000000u64
+        assert w.has_ready_dirty(t_cap)
+        let ready_a = w.take_ready_dirty(t_cap)
+        assert ready_a.contains("A")
+    }
+}
+
+test "watcher: overflow and Delete events conservatively force dirty_full" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dir_a = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(dir_a)?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", dir_a.clone())])
+
+        // 1. Delete event on a path that no longer exists must set dirty_full = true.
+        let gone_path = std.path.join(dir_a.clone(), "deleted-dir-or-file")
+        let t0: u64 = 500000000000u64
+        w.process_event(gone_path, watch.Kind.Delete, t0)
+        let d1 = w.take_dirty()
+        match d1.get_view("A") {
+            .Some(batch) => assert batch.full,
+            .None => assert false,
+        }
+
+        // 2. Overflow event must set dirty_full = true.
+        w.handle_overflow_roots([9999u32], t0 + 1000000000u64)
+        let d2 = w.take_dirty()
+        match d2.get_view("A") {
+            .Some(batch) => assert batch.full,
+            .None => assert false,
+        }
+    }
+}
+
+test "watcher: path/mtime-aware suppression drops only exact self-writes and preserves concurrent user edits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "root")
+        std.sys.Fs.make_dir_all(root)?
+        let f_self = std.path.join(root, "synced.txt")
+        let f_other = std.path.join(root, "user.txt")
+        std.sys.Fs.write(f_self, std.bytes.of_str("from drive"))?
+        std.sys.Fs.write(f_other, std.bytes.of_str("user edit"))?
+        let st_self = std.sys.Fs.lstat(f_self)?
+
+        let w = DriveWatcher.open()?
+        defer DriveWatcher.close(move w)
+        w.sync_pairs([make_pair("A", root)])
+
+        // Record exact self-write for synced.txt.
+        w.record_self_write("A", "synced.txt", st_self.len.to_i64(), st_self.modified.ns, 5000u64)
+        let now = paths.mono_ns()
+
+        // 1. Event matching exact self-write (size & mtime) is suppressed.
+        w.process_event(f_self.clone(), watch.Kind.Update, now)
+        assert !w.has_pending_dirty()
+
+        // 2. Concurrent user edit to an unrelated file is NOT suppressed!
+        w.process_event(f_other, watch.Kind.Update, now)
+        assert w.has_pending_dirty()
+        let d_other = w.take_dirty()
+        match d_other.get_view("A") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "user.txt",
+            .None => assert false,
+        }
+
+        // 3. Concurrent user edit to synced.txt itself (changing content/size) is NOT suppressed!
+        std.sys.Fs.write(f_self, std.bytes.of_str("user concurrently modified synced.txt!"))?
+        w.process_event(f_self, watch.Kind.Update, now)
+        assert w.has_pending_dirty()
+        let d_mod = w.take_dirty()
+        match d_mod.get_view("A") {
+            .Some(b) => assert !b.full && b.rels.len() == 1u64 && b.rels[0u64] == "synced.txt",
+            .None => assert false,
+        }
+    }
+}
