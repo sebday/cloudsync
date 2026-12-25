@@ -1,9 +1,11 @@
 namespace cli;
 
 priv const DRIVE_REMOTE_POLL_MS: i64 = 30000;
-priv const DRIVE_FULL_SCAN_NS: i64 = 1800000000000; // 30 minutes
-priv const TOTALS_REFRESH_NS: i64 = 600000000000;   // 10 minutes
+priv const DRIVE_FULL_SCAN_NS: u64 = 1800000000000u64; // 30 minutes
+priv const TOTALS_REFRESH_NS: u64 = 600000000000u64;   // 10 minutes
 priv const QUOTA_TTL_SEC: i64 = 60;
+priv const PAIR_BACKOFF_BASE_NS: u64 = 30000000000u64; // 30 seconds
+priv const PAIR_BACKOFF_MAX_NS: u64 = 600000000000u64; // 10 minutes
 
 priv fn print_out(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { _ => false }
@@ -21,19 +23,49 @@ priv fn make_cmd(prog: str, args: Vec<str>) -> std.sys.Command {
     cmd
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let out = ""
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-        i += 1u64
+priv fn acquire_sync_lock(action_desc: str) -> Option<paths.FileLock> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lock_res = try {
+        paths.FileLock.try_acquire(paths.lock_file())?
+    } catch {
+        e => {
+            print_err("failed to open sync lock: ${e.kind.message()}")
+            return .None
+        },
     }
-    out
+    match move lock_res {
+        .Some(lk) => .Some(move lk),
+        .None => {
+            print_err("stop EvoSync daemon/sync before ${action_desc}")
+            .None
+        },
+    }
+}
+
+priv fn spawn_detached(cmd: std.sys.Command, move out_stream: std.sys.Stream, move err_stream: std.sys.Stream) -> bool needs { std.sys.Process } {
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: move out_stream,
+        stderr: move err_stream,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child_opt = try {
+        Option.Some(std.sys.spawn_io(cmd, sopts)?)
+    } catch {
+        _ => Option<std.sys.IoChild>.None,
+    }
+    match move child_opt {
+        .None => false,
+        .Some(child) => match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(de) => {
+                let std.sys.IoDetachError { child: ch2, error: _ } = move de
+                std.sys.IoChild.abort(move ch2)
+                false
+            },
+        },
+    }
 }
 
 priv fn log_info(msg: str) needs { std.Log } {
@@ -79,10 +111,10 @@ priv fn empty_status_json(err_msg: str) -> std.json.Value needs { std.sys.Clock 
     root.push("error", std.json.Value.Str(err_msg.clone()))
     root.push("status", std.json.Value.Str("Error"))
     root.push("paused", std.json.Value.Bool(false))
-    root.push("accounts", paths.json_list([]))
-    root.push("files", paths.json_list([]))
-    root.push("errors", paths.json_list([]))
-    root.push("recent", paths.json_list([]))
+    root.push("accounts", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("files", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("errors", std.json.Value.List(std.buf.new<std.json.Value>()))
+    root.push("recent", std.json.Value.List(std.buf.new<std.json.Value>()))
     root.push("syncedFiles", std.json.Value.from_i64(0))
     root.push("syncedBytes", std.json.Value.from_i64(0))
     root.push("needsSetup", std.json.Value.Bool(true))
@@ -144,25 +176,48 @@ priv fn refresh_quotas_if_stale(cfg: config.Config) needs { http.Client, std.sys
     }
 }
 
-priv fn update_totals(cfg: config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn update_totals_with_db(mut db: state.DriveDb, cfg: config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let files: i64 = 0
     let bytes: i64 = 0
     for pair in cfg.pairs {
-        if config.effective_engine(pair) == "drive" {
-            match state.drive_pair_totals(pair.id) {
-                .Some((c, b)) => {
-                    files += c
-                    bytes += b
-                    continue
-                },
-                .None => {},
-            }
+        match db.pair_totals(pair.id) {
+            .Some((c, b)) => {
+                files += c
+                bytes += b
+                continue
+            },
+            .None => {},
         }
         let (c, b) = sync.walk_pair_totals(pair)
         files += c
         bytes += b
     }
     state.save_totals(files, bytes)
+}
+
+priv fn update_totals(cfg: config.Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let db_opt = try {
+        Option.Some(state.DriveDb.open()?)
+    } catch {
+        _ => Option<state.DriveDb>.None,
+    }
+    match move db_opt {
+        .Some(db) => {
+            let mut_db = move db
+            defer state.DriveDb.close(move mut_db)
+            update_totals_with_db(mut mut_db, cfg)
+        },
+        .None => {
+            let files: i64 = 0
+            let bytes: i64 = 0
+            for pair in cfg.pairs {
+                let (c, b) = sync.walk_pair_totals(pair)
+                files += c
+                bytes += b
+            }
+            state.save_totals(files, bytes)
+        },
+    }
 }
 
 priv fn load_or_collect_status(cfg: config.Config, daemon_alive: bool) -> std.json.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
@@ -213,7 +268,7 @@ priv fn load_or_collect_status(cfg: config.Config, daemon_alive: bool) -> std.js
                     }
                 }
                 root.push("daemon", std.json.Value.Bool(true))
-                let acc_out: Vec<std.json.Value> = []
+                let acc_out = std.buf.new<std.json.Value>()
                 let acc_opt = try { Option.Some(parsed.get("accounts")?) } catch { _ => Option<std.json.Value>.None }
                 match acc_opt {
                     .Some(av) => match av {
@@ -234,16 +289,16 @@ priv fn load_or_collect_status(cfg: config.Config, daemon_alive: bool) -> std.js
                                         .None => {},
                                     }
                                 }
-                                let ex_arr: Vec<std.json.Value> = []
+                                let ex_arr = std.buf.new<std.json.Value>()
                                 match config.pair_by_id(cfg, id) {
                                     .Some(p) => {
                                         for ex in p.exclude {
-                                            ex_arr.push(std.json.Value.Str(ex.clone()))
+                                            std.buf.push(mut ex_arr, std.json.Value.Str(ex.clone()))
                                         }
                                     },
                                     .None => {},
                                 }
-                                ao.push("exclude", paths.json_list(ex_arr))
+                                ao.push("exclude", std.json.Value.List(move ex_arr))
                                 let ready = try { item.get("ready")?.as_bool() ?? false } catch { _ => false }
                                 match quotas.get_view(id) {
                                     .Some(q) => {
@@ -255,14 +310,14 @@ priv fn load_or_collect_status(cfg: config.Config, daemon_alive: bool) -> std.js
                                     },
                                     .None => {},
                                 }
-                                acc_out.push(ao.finish())
+                                std.buf.push(mut acc_out, ao.finish())
                             }
                         },
                         _ => {},
                     },
                     .None => {},
                 }
-                root.push("accounts", paths.json_list(acc_out))
+                root.push("accounts", std.json.Value.List(move acc_out))
                 return root.finish()
             },
             .None => {},
@@ -319,15 +374,8 @@ priv fn cmd_start() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sy
         _ => "evosync",
     }
     let out_log = paths.daemon_out_file()
-    let sh = make_cmd("sh", ["-c", "nohup \"$1\" daemon >> \"$2\" 2>&1 < /dev/null &", "_", exe, out_log])
-    let ok = try {
-        match std.sys.Process.run_status(sh)?.status {
-            .Code(0) => true,
-            _ => false,
-        }
-    } catch {
-        _ => false,
-    }
+    let dcmd = make_cmd(exe, ["daemon"])
+    let ok = spawn_detached(dcmd, move std.sys.Stream.File { path: out_log, append: true }, move std.sys.Stream.MergeStdout)
     if !ok {
         print_err("failed to start evosync daemon")
         return 1u8
@@ -607,7 +655,28 @@ priv fn cmd_connect(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sy
     0u8
 }
 
-priv fn cmd_set_client(client_id: str, client_secret: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_set_client(client_id: str, client_secret_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let secret = if client_secret_arg == "-" || client_secret_arg.len() == 0u64 {
+        let env_sec = (std.sys.Env.var("EVOSYNC_CLIENT_SECRET") ?? "").trim()
+        if env_sec.len() > 0u64 {
+            env_sec
+        } else {
+            let raw_in = std.bytes.Bytes.with_capacity(256u64)
+            let _ = try {
+                std.sys.Stdio.read_in_max(mut raw_in, 4096u64)?
+            } catch {
+                _ => 0u64,
+            }
+            let txt = try {
+                std.text.from_utf8(raw_in.view_of().to_vec())?
+            } catch {
+                _ => "",
+            }
+            txt.trim()
+        }
+    } else {
+        client_secret_arg.clone()
+    }
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -617,7 +686,7 @@ priv fn cmd_set_client(client_id: str, client_secret: str) -> u8 needs { std.sys
         },
     }
     cfg.client_id = client_id.clone()
-    cfg.client_secret = client_secret.clone()
+    cfg.client_secret = secret
     let ok = try { config.save_config(cfg)?; true } catch { _ => false }
     if !ok {
         print_err("failed to save config")
@@ -628,15 +697,16 @@ priv fn cmd_set_client(client_id: str, client_secret: str) -> u8 needs { std.sys
 }
 
 priv fn cmd_set_engine(pair_id: str, raw_engine: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let eng = ascii_lower(raw_engine.trim())
-    if eng != "drive" && eng != "bisync" {
-        print_err("engine must be drive or bisync")
+    let eng = std.text.lower(raw_engine.trim())
+    if eng != "drive" {
+        print_err("engine must be drive (legacy bisync has been removed)")
         return 1u8
     }
-    if paths.bisync_running() {
-        print_err("stop EvoSync sync before changing engine")
-        return 1u8
+    let lk = match acquire_sync_lock("changing engine") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -798,11 +868,15 @@ priv fn cmd_folders(pair_id: str) -> u8 needs { http.Client, std.sys.Clock, std.
             return 1u8
         },
     }
+    let folders_buf = std.buf.new<std.json.Value>()
+    for f in folders {
+        std.buf.push(mut folders_buf, f.clone())
+    }
     let root = std.json.object()
     root.push("ok", std.json.Value.Bool(true))
     root.push("pair", std.json.Value.Str(pair.id.clone()))
     root.push("local", std.json.Value.Str(pair.local.clone()))
-    root.push("folders", paths.json_list(folders))
+    root.push("folders", std.json.Value.List(move folders_buf))
     print_out(root.finish().encode())
     0u8
 }
@@ -825,10 +899,11 @@ priv fn cmd_set_folder(pair_id: str, folder_raw: str, mode_raw: str, dest_raw: s
         print_err("invalid folder")
         return 1u8
     }
-    if paths.bisync_running() {
-        print_err("stop EvoSync sync before changing folder settings")
-        return 1u8
+    let lk = match acquire_sync_lock("changing folder settings") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -842,7 +917,7 @@ priv fn cmd_set_folder(pair_id: str, folder_raw: str, mode_raw: str, dest_raw: s
         print_err("unknown pair: ${pair_id}")
         return 1u8
     }
-    let mode = ascii_lower(mode_raw.trim())
+    let mode = std.text.lower(mode_raw.trim())
     if mode == "include" || mode == "included" || mode == "on" || mode == "exclude" || mode == "excluded" || mode == "off" {
         let included = mode == "include" || mode == "included" || mode == "on"
         let pair = cfg.pairs[idx.to_u64()].clone()
@@ -956,10 +1031,11 @@ priv fn cmd_set_folder(pair_id: str, folder_raw: str, mode_raw: str, dest_raw: s
 }
 
 priv fn cmd_set_root(pair_id: str, dest_raw: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if paths.bisync_running() {
-        print_err("stop EvoSync sync before changing an account location")
-        return 1u8
+    let lk = match acquire_sync_lock("changing an account location") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -1050,7 +1126,7 @@ priv fn select_pairs(cfg: config.Config, pair_id: str) -> Option<Vec<config.Pair
     }
 }
 
-priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> bool needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> bool needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let client = try {
         drive.DriveClient.open(pair, cfg)?
     } catch {
@@ -1079,9 +1155,6 @@ priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> b
     for ev in stats.events {
         if ev.action != "adopt" {
             print_out("  ${ev.action}: ${ev.rel}")
-            if !dry_run {
-                state.record_drive_event(pair.id, ev.action, ev.rel, ev.file_id)
-            }
         }
     }
     let mode_lbl = if dry_run { "dry-run" } else { "synced" }
@@ -1089,11 +1162,12 @@ priv fn run_drive_cli(cfg: config.Config, pair: config.Pair, dry_run: bool) -> b
     true
 }
 
-priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if paths.daemon_running() || paths.bisync_running() {
-        print_err("stop EvoSync sync before a dry-run")
-        return 1u8
+priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("a dry-run") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -1124,15 +1198,12 @@ priv fn cmd_dry_run(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sy
     code
 }
 
-priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if paths.daemon_running() {
-        print_err("stop the EvoSync daemon before bootstrap")
-        return 1u8
+priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("bootstrap") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
-    if paths.bisync_running() {
-        print_err("a EvoSync bisync is already running")
-        return 1u8
-    }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -1167,11 +1238,12 @@ priv fn cmd_bootstrap(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.
     0u8
 }
 
-priv fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if paths.daemon_running() || paths.bisync_running() {
-        print_err("stop EvoSync sync before a manual sync")
-        return 1u8
+priv fn cmd_sync(pair_id: str) -> u8 needs { http.Client, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let lk = match acquire_sync_lock("a manual sync") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let cfg = try {
         config.ensure_config()?
     } catch {
@@ -1245,14 +1317,14 @@ priv fn cmd_open(pair_id: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             .None => false,
         }
         if has_dbus {
-            make_cmd("sh", ["-c", "nohup dbus-run-session -- thunar --window --class=floating-window --name=floating-window \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+            make_cmd("dbus-run-session", ["--", "thunar", "--window", "--class=floating-window", "--name=floating-window", pair.local.clone()])
         } else {
-            make_cmd("sh", ["-c", "nohup thunar --window --class=floating-window --name=floating-window \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+            make_cmd("thunar", ["--window", "--class=floating-window", "--name=floating-window", pair.local.clone()])
         }
     } else {
-        make_cmd("sh", ["-c", "nohup xdg-open \"$1\" >/dev/null 2>&1 &", "_", pair.local.clone()])
+        make_cmd("xdg-open", [pair.local.clone()])
     }
-    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+    let _ = spawn_detached(cmd, move std.sys.Stream.Null, move std.sys.Stream.Null)
     0u8
 }
 
@@ -1280,7 +1352,7 @@ priv fn wait_or_wake(
         if sig_triggered(sig) {
             return (false, move w_opt)
         }
-        let elapsed = paths.mono_ns() - start
+        let elapsed = paths.elapsed_ns(paths.mono_ns(), start)
         if elapsed >= target_ns {
             return (true, move w_opt)
         }
@@ -1309,6 +1381,28 @@ priv linear struct CachedClient {
     client: drive.DriveClient,
 }
 
+priv fn close_cached_client(move cc: CachedClient) {
+    let CachedClient { pair_id: _, cache_key: _, client } = move cc
+    drive.DriveClient.close(move client)
+}
+
+priv fn prune_client_cache(mut cache: Vec<CachedClient>, cfg: config.Config) {
+    let old = std.mem.take(mut cache)
+    std.Vec.drain_with(move old, { move cc =>
+        match config.pair_by_id(cfg, cc.pair_id) {
+            .Some(p) => {
+                let want_key = "${p.remote}|${cfg.client_id}|${cfg.client_secret}"
+                if cc.cache_key == want_key {
+                    cache.push(move cc)
+                } else {
+                    close_cached_client(move cc)
+                }
+            },
+            .None => close_cached_client(move cc),
+        }
+    })
+}
+
 priv fn get_cached_client(
     mut cache: Vec<CachedClient>,
     cfg: config.Config,
@@ -1322,6 +1416,15 @@ priv fn get_cached_client(
         }
         i += 1u64
     }
+    // Evict any stale entry for the same pair_id with outdated credentials/remote.
+    let old = std.mem.take(mut cache)
+    std.Vec.drain_with(move old, { move cc =>
+        if cc.pair_id == pair.id {
+            close_cached_client(move cc)
+        } else {
+            cache.push(move cc)
+        }
+    })
     let fresh = drive.DriveClient.open(pair, cfg)?
     let handle = drive.DriveClient.share(fresh)
     cache.push(CachedClient {
@@ -1332,6 +1435,12 @@ priv fn get_cached_client(
     handle
 }
 
+priv fn pair_error_backoff_ns(err_count: u64) -> u64 {
+    let shift = if err_count <= 1u64 { 0u64 } else if err_count > 6u64 { 5u64 } else { err_count - 1u64 }
+    let d = PAIR_BACKOFF_BASE_NS << shift
+    if d > PAIR_BACKOFF_MAX_NS { PAIR_BACKOFF_MAX_NS } else { d }
+}
+
 priv fn run_daemon_inner() -> u8 needs {
     http.Client,
     std.Log,
@@ -1340,6 +1449,7 @@ priv fn run_daemon_inner() -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -1354,6 +1464,17 @@ priv fn run_daemon_inner() -> u8 needs {
         _ => {
             let _ = try { std.sys.Fs.remove(paths.pid_file())?; true } catch { _ => false }
             print_err("failed to register signal watcher")
+            return 1u8
+        },
+    }
+
+    let db = try {
+        state.DriveDb.open()?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { _ => false }
+            let _ = try { std.sys.Fs.remove(paths.pid_file())?; true } catch { _ => false }
+            print_err("failed to open persistent drive.db")
             return 1u8
         },
     }
@@ -1373,6 +1494,9 @@ priv fn run_daemon_inner() -> u8 needs {
 
     let last_totals_ns: u64 = 0u64
     let last_full_scan: Map<str, u64> = Map.new()
+    let pair_err_count: Map<str, u64> = Map.new()
+    let pair_backoff_until: Map<str, u64> = Map.new()
+    let pair_last_err: Map<str, str> = Map.new()
     let client_cache: Vec<CachedClient> = []
     let host = paths.hostname()
     let stop_requested = false
@@ -1396,6 +1520,9 @@ priv fn run_daemon_inner() -> u8 needs {
             },
         }
 
+        // Evict stale or removed pair clients on config/credential changes.
+        prune_client_cache(mut client_cache, cfg)
+
         // Sync inotify watches with latest config pairs.
         match move w_opt {
             .Some(w) => {
@@ -1415,10 +1542,11 @@ priv fn run_daemon_inner() -> u8 needs {
 
         refresh_quotas_if_stale(cfg)
 
+        let now_loop = paths.mono_ns()
         let (dirty_pairs, has_watcher) = match move w_opt {
             .Some(w) => {
                 let mut_w = move w
-                let d = mut_w.take_dirty()
+                let d = mut_w.take_ready_dirty(now_loop)
                 w_opt = .Some(move mut_w)
                 (d, true)
             },
@@ -1430,13 +1558,8 @@ priv fn run_daemon_inner() -> u8 needs {
 
         let errors: Vec<str> = []
         let any_changed = false
-        let all_drive = cfg.pairs.len() > 0u64
 
         for pair in cfg.pairs {
-            let eng = config.effective_engine(pair)
-            if eng != "drive" {
-                all_drive = false
-            }
             if sig_triggered(sig) {
                 stop_requested = true
                 break
@@ -1458,15 +1581,31 @@ priv fn run_daemon_inner() -> u8 needs {
             }
 
             let now_m = paths.mono_ns()
+            // Per-pair exponential backoff on repeated sync errors (unless local dirty batch arrived).
+            let has_local_dirty = dirty_pairs.contains(pair.id)
+            if !has_local_dirty {
+                let bo_until = match pair_backoff_until.get_view(pair.id) {
+                    .Some(u) => u.to_owned(),
+                    .None => 0u64,
+                }
+                if bo_until > 0u64 && now_m < bo_until {
+                    match pair_last_err.get_view(pair.id) {
+                        .Some(prev_e) => errors.push(prev_e.to_owned()),
+                        .None => {},
+                    }
+                    continue
+                }
+            }
+
             let dirty_rels: Vec<str> = []
             let remote_only = false
             let is_full_scan = false
-            if eng == "drive" && has_watcher {
+            if has_watcher {
                 let last_fs = match last_full_scan.get_view(pair.id) {
                     .Some(ts) => ts.to_owned(),
                     .None => 0u64,
                 }
-                let due_full = last_fs == 0u64 || (now_m - last_fs) >= DRIVE_FULL_SCAN_NS.to_u64()
+                let due_full = last_fs == 0u64 || paths.elapsed_ns(now_m, last_fs) >= DRIVE_FULL_SCAN_NS
                 match dirty_pairs.get_view(pair.id) {
                     .Some(batch) => {
                         if due_full || batch.full || batch.rels.len() == 0u64 {
@@ -1495,22 +1634,17 @@ priv fn run_daemon_inner() -> u8 needs {
                 state.save_status(state.collect_status(cfg, true, [], errors, true))
             }
 
-            // Suppress self-generated inotify events during sync.
-            match move w_opt {
-                .Some(w) => {
-                    let mut_w = move w
-                    mut_w.suppress_for_ms(pair.id, 86400000)
-                    w_opt = .Some(move mut_w)
-                },
-                .None => { w_opt = .None },
-            }
-
             let c_opt = try {
                 Option.Some(get_cached_client(mut client_cache, cfg, pair)?)
             } catch {
                 e => {
                     let emsg = "${pair.id}: ${e.message}"
                     errors.push(emsg.clone())
+                    pair_last_err.insert(pair.id.clone(), emsg)
+                    let prev_c = match pair_err_count.get_view(pair.id) { .Some(c) => c.to_owned(), .None => 0u64 }
+                    let next_c = prev_c + 1u64
+                    pair_err_count.insert(pair.id.clone(), next_c)
+                    pair_backoff_until.insert(pair.id.clone(), paths.mono_ns() + pair_error_backoff_ns(next_c))
                     std.Log.error("drive client open failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
                     Option<drive.DriveClient>.None
                 },
@@ -1527,11 +1661,16 @@ priv fn run_daemon_inner() -> u8 needs {
                         dirty_rels: dirty_rels,
                     }
                     let sync_res = try {
-                        Option.Some(sync.sync_drive_pair(client, cfg, pair, opts, true)?)
+                        Option.Some(sync.sync_drive_pair_with_db(mut db, client, cfg, pair, opts, true)?)
                     } catch {
                         e => {
                             let emsg = "${pair.id}: ${e.message}"
                             errors.push(emsg.clone())
+                            pair_last_err.insert(pair.id.clone(), emsg)
+                            let prev_c = match pair_err_count.get_view(pair.id) { .Some(c) => c.to_owned(), .None => 0u64 }
+                            let next_c = prev_c + 1u64
+                            pair_err_count.insert(pair.id.clone(), next_c)
+                            pair_backoff_until.insert(pair.id.clone(), paths.mono_ns() + pair_error_backoff_ns(next_c))
                             std.Log.error("drive sync failed", [std.log.Field.Str("pair", pair.id), std.log.Field.Str("err", e.message)])
                             Option<sync.SyncStats>.None
                         },
@@ -1539,8 +1678,28 @@ priv fn run_daemon_inner() -> u8 needs {
                     drive.DriveClient.close(move client)
                     match sync_res {
                         .Some(st) => {
+                            let _ = pair_err_count.remove(pair.id.clone())
+                            let _ = pair_backoff_until.remove(pair.id.clone())
+                            let _ = pair_last_err.remove(pair.id.clone())
                             if is_full_scan {
                                 last_full_scan.insert(pair.id.clone(), paths.mono_ns())
+                            }
+                            // Register path/mtime-aware self-write suppressions (never drops concurrent user edits).
+                            if st.touches.len() > 0u64 {
+                                match move w_opt {
+                                    .Some(w) => {
+                                        let mut_w = move w
+                                        for touch in st.touches {
+                                            if touch.is_delete {
+                                                mut_w.record_self_delete(pair.id, touch.rel, watcher.DEFAULT_SELF_WRITE_TTL_MS)
+                                            } else {
+                                                mut_w.record_self_write(pair.id, touch.rel, touch.size, touch.mod_ns, watcher.DEFAULT_SELF_WRITE_TTL_MS)
+                                            }
+                                        }
+                                        w_opt = .Some(move mut_w)
+                                    },
+                                    .None => { w_opt = .None },
+                                }
                             }
                             for ev in st.events {
                                 if ev.action != "adopt" {
@@ -1549,11 +1708,6 @@ priv fn run_daemon_inner() -> u8 needs {
                                         std.log.Field.Str("action", ev.action),
                                         std.log.Field.Str("rel", ev.rel),
                                     ])
-                                    state.record_drive_event(pair.id, ev.action, ev.rel, ev.file_id)
-                                    if ev.action == "download" || ev.action == "upload" || ev.action == "conflict" {
-                                        let prov = if pair.provider.len() > 0u64 { pair.provider.clone() } else { "Google Drive" }
-                                        state.append_recent(paths.base_name(ev.rel), prov)
-                                    }
                                 }
                             }
                             let total_ops = st.adopted + st.downloaded + st.uploaded + st.moved + st.trashed + st.conflicts
@@ -1575,16 +1729,6 @@ priv fn run_daemon_inner() -> u8 needs {
                 },
                 .None => {},
             }
-
-            // 500ms grace window after sync so kernel-queued events from our own writes don't re-trigger.
-            match move w_opt {
-                .Some(w) => {
-                    let mut_w = move w
-                    mut_w.suppress_for_ms(pair.id, 500)
-                    w_opt = .Some(move mut_w)
-                },
-                .None => { w_opt = .None },
-            }
         }
 
         if stop_requested || sig_triggered(sig) {
@@ -1592,21 +1736,15 @@ priv fn run_daemon_inner() -> u8 needs {
         }
 
         let now_t = paths.mono_ns()
-        if any_changed || last_totals_ns == 0u64 || (now_t - last_totals_ns) >= TOTALS_REFRESH_NS.to_u64() {
-            update_totals(cfg)
-            state.checkpoint_drive_db()
+        if any_changed || last_totals_ns == 0u64 || paths.elapsed_ns(now_t, last_totals_ns) >= TOTALS_REFRESH_NS {
+            update_totals_with_db(mut db, cfg)
+            db.checkpoint()
             last_totals_ns = now_t
         }
 
         state.save_status(state.collect_status(cfg, false, [], errors, true))
 
-        let wait_ms = if all_drive {
-            DRIVE_REMOTE_POLL_MS
-        } else {
-            let sec = if cfg.interval_sec < 30 { 30 } else { cfg.interval_sec }
-            sec * 1000
-        }
-        let (cont, w2) = wait_or_wake(wait_ms, sig, move w_opt)
+        let (cont, w2) = wait_or_wake(DRIVE_REMOTE_POLL_MS, sig, move w_opt)
         w_opt = move w2
         if !cont {
             break
@@ -1615,13 +1753,13 @@ priv fn run_daemon_inner() -> u8 needs {
 
     log_info("evosync blood daemon stopping cleanly")
     std.Vec.drain_with(move client_cache, { move cc =>
-        let CachedClient { pair_id: _, cache_key: _, client } = move cc
-        drive.DriveClient.close(move client)
+        close_cached_client(move cc)
     })
     match move w_opt {
         .Some(w) => watcher.DriveWatcher.close(move w),
         .None => {},
     }
+    state.DriveDb.close(move db)
     let _ = try { std.sys.Signals.close(move sig)?; true } catch { _ => false }
     let final_cfg = try { config.ensure_config()? } catch { _ => config.default_config() }
     state.save_status(state.collect_status(final_cfg, false, [], [], false))
@@ -1636,14 +1774,16 @@ priv fn cmd_daemon() -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    if paths.daemon_running() {
-        print_err("evosync daemon already running")
-        return 1u8
+    let lk = match acquire_sync_lock("starting evosync daemon (already running)") {
+        .Some(l) => move l,
+        .None => return 1u8,
     }
+    defer paths.FileLock.release(move lk)
     let log_cfg = log.File.Config {
         path: paths.log_file(),
         min_level: .Info,
@@ -1672,6 +1812,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -1726,15 +1867,16 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return cmd_connect(args[1u64])
     }
     if cmd == "set-client" {
-        if args.len() < 3u64 {
-            print_err("usage: evosync set-client <client_id> <client_secret>")
+        if args.len() < 2u64 {
+            print_err("usage: evosync set-client <client_id> [client_secret|-]")
             return 1u8
         }
-        return cmd_set_client(args[1u64], args[2u64])
+        let sec = if args.len() >= 3u64 { args[2u64] } else { "-" }
+        return cmd_set_client(args[1u64], sec)
     }
     if cmd == "set-engine" {
         if args.len() < 3u64 {
-            print_err("usage: evosync set-engine <pair> drive|bisync")
+            print_err("usage: evosync set-engine <pair> drive")
             return 1u8
         }
         return cmd_set_engine(args[1u64], args[2u64])

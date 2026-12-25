@@ -1,21 +1,33 @@
 namespace watcher
 
-pub const WATCH_DEBOUNCE_MS: i64 = 1500
+pub const WATCH_DEBOUNCE_MS: u64 = 1500u64
+pub const WATCH_MAX_DEBOUNCE_MS: u64 = 10000u64
 pub const MAX_TARGETED_RELS: u64 = 64u64
+pub const DEFAULT_SELF_WRITE_TTL_MS: u64 = 2500u64
 
 pub struct DirtyBatch {
     pub full: bool,
     pub rels: Vec<str>,
 }
 
+pub struct SelfWriteRecord {
+    pub size: i64,
+    pub mod_ns: i64,
+    pub is_delete: bool,
+    pub expires_mono_ns: u64,
+}
+
 pub linear struct DriveWatcher {
     inner: watch.Watch,
     pairs: Vec<config.Pair>,
     attached: Map<str, bool>,
+    root_to_pair: Map<u32, str>,
+    last_watch_errors: u64,
     dirty_full: Map<str, bool>,
     dirty_rels: Map<str, Map<str, bool>>,
-    suppress_until_ns: Map<str, i64>,
-    debounce_due_ns: i64,
+    self_writes: Map<str, Map<str, SelfWriteRecord>>,
+    debounce_first_ns: Map<str, u64>,
+    debounce_due_ns: Map<str, u64>,
 }
 
 pub fn DriveWatcher.open() -> DriveWatcher needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -44,27 +56,39 @@ pub fn DriveWatcher.open() -> DriveWatcher needs { std.sys.Fs } fails { std.sys.
         inner: move w,
         pairs: [],
         attached: Map.new(),
+        root_to_pair: Map.new(),
+        last_watch_errors: 0u64,
         dirty_full: Map.new(),
         dirty_rels: Map.new(),
-        suppress_until_ns: Map.new(),
-        debounce_due_ns: 0,
+        self_writes: Map.new(),
+        debounce_first_ns: Map.new(),
+        debounce_due_ns: Map.new(),
     }
 }
 
 pub fn DriveWatcher.close(move w: DriveWatcher) needs { std.sys.Fs } {
-    let DriveWatcher { inner, pairs: _, attached: _, dirty_full: _, dirty_rels: _, suppress_until_ns: _, debounce_due_ns: _ } = move w
+    let DriveWatcher {
+        inner,
+        pairs: _,
+        attached: _,
+        root_to_pair: _,
+        last_watch_errors: _,
+        dirty_full: _,
+        dirty_rels: _,
+        self_writes: _,
+        debounce_first_ns: _,
+        debounce_due_ns: _,
+    } = move w
     watch.Watch.close(move inner)
 }
 
 pub fn DriveWatcher.sync_pairs(mut w: DriveWatcher, pairs: Vec<config.Pair>) needs { std.sys.Fs } {
     w.pairs = pairs.clone()
     for p in pairs {
-        if config.effective_engine(p) != "drive" {
-            continue
-        }
         if p.local.len() > 0u64 && !w.attached.contains(p.local) && (std.sys.Fs.exists(p.local) ?? false) {
-            if watch.Watch.attach(mut w.inner, p.local) is .Some(_) {
+            if watch.Watch.attach(mut w.inner, p.local) is .Some(rid) {
                 w.attached.insert(p.local.clone(), true)
+                w.root_to_pair.insert(rid, p.id.clone())
             }
         }
         for folder in p.folder_locals.keys_view() {
@@ -73,17 +97,255 @@ pub fn DriveWatcher.sync_pairs(mut w: DriveWatcher, pairs: Vec<config.Pair>) nee
             }
             let loc = config.folder_local(p, folder)
             if loc.len() > 0u64 && !w.attached.contains(loc) && (std.sys.Fs.exists(loc) ?? false) {
-                if watch.Watch.attach(mut w.inner, loc) is .Some(_) {
+                if watch.Watch.attach(mut w.inner, loc) is .Some(rid) {
                     w.attached.insert(loc, true)
+                    w.root_to_pair.insert(rid, p.id.clone())
                 }
             }
         }
     }
 }
 
-pub fn DriveWatcher.suppress_for_ms(mut w: DriveWatcher, pair_id: str, ms: i64) needs { std.sys.Clock } {
-    let until = paths.now_unix_ns() + ms * 1000000
-    w.suppress_until_ns.insert(pair_id.clone(), until)
+/// Records an exact local file write performed by sync so only matching kernel-queued events
+/// (same path, size, and mtime within `ttl_ms`) are suppressed. Any concurrent user edit on
+/// the same file (different size/mtime) or any other file is never dropped.
+pub fn DriveWatcher.record_self_write(
+    mut w: DriveWatcher,
+    pair_id: str,
+    rel: str,
+    size: i64,
+    mod_ns: i64,
+    ttl_ms: u64,
+) needs { std.sys.Clock } {
+    let clean = paths.clean_rel(rel)
+    if pair_id.len() == 0u64 || clean.len() == 0u64 {
+        return
+    }
+    let now = paths.mono_ns()
+    let eff_ttl = if ttl_ms == 0u64 { DEFAULT_SELF_WRITE_TTL_MS } else { ttl_ms }
+    let pmap: Map<str, SelfWriteRecord> = match w.self_writes.get_view(pair_id) {
+        .Some(existing) => existing.to_owned(),
+        .None => Map.new(),
+    }
+    pmap.insert(clean, SelfWriteRecord {
+        size: size,
+        mod_ns: mod_ns,
+        is_delete: false,
+        expires_mono_ns: now + eff_ttl * 1000000u64,
+    })
+    w.self_writes.insert(pair_id.clone(), pmap)
+}
+
+/// Records a local file/directory removal performed by sync so the resulting `.Delete`
+/// notification is suppressed only while the path remains absent.
+pub fn DriveWatcher.record_self_delete(
+    mut w: DriveWatcher,
+    pair_id: str,
+    rel: str,
+    ttl_ms: u64,
+) needs { std.sys.Clock } {
+    let clean = paths.clean_rel(rel)
+    if pair_id.len() == 0u64 || clean.len() == 0u64 {
+        return
+    }
+    let now = paths.mono_ns()
+    let eff_ttl = if ttl_ms == 0u64 { DEFAULT_SELF_WRITE_TTL_MS } else { ttl_ms }
+    let pmap: Map<str, SelfWriteRecord> = match w.self_writes.get_view(pair_id) {
+        .Some(existing) => existing.to_owned(),
+        .None => Map.new(),
+    }
+    pmap.insert(clean, SelfWriteRecord {
+        size: 0,
+        mod_ns: 0,
+        is_delete: true,
+        expires_mono_ns: now + eff_ttl * 1000000u64,
+    })
+    w.self_writes.insert(pair_id.clone(), pmap)
+}
+
+priv fn DriveWatcher.is_self_event_suppressed(
+    mut w: DriveWatcher,
+    pair_id: str,
+    rel: str,
+    ev_path: str,
+    kind: watch.Kind,
+    now: u64,
+) -> bool needs { std.sys.Fs } {
+    let rec_opt: Option<SelfWriteRecord> = match w.self_writes.get_view(pair_id) {
+        .Some(pmap) => match pmap.get_view(rel) {
+            .Some(r) => .Some(r.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let rec = match rec_opt {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if now >= rec.expires_mono_ns {
+        return false
+    }
+    if rec.is_delete {
+        if !(kind is .Delete) {
+            return false
+        }
+        // Only suppress if the path is still absent; if the user recreated it, do NOT suppress!
+        let still_gone = try {
+            let _ = std.sys.Fs.lstat(ev_path)?
+            false
+        } catch {
+            e => e.kind is .NotFound,
+        }
+        return still_gone
+    }
+    if kind is .Delete {
+        return false
+    }
+    let st_opt = try {
+        Option.Some(std.sys.Fs.lstat(ev_path)?)
+    } catch {
+        _ => Option<std.sys.Stat>.None,
+    }
+    match st_opt {
+        .Some(st) => st.len.to_i64() == rec.size && st.modified.ns == rec.mod_ns,
+        .None => false,
+    }
+}
+
+priv fn DriveWatcher.schedule_debounce(mut w: DriveWatcher, pair_id: str, now: u64) {
+    let first = match w.debounce_first_ns.get_view(pair_id) {
+        .Some(ts) => ts.to_owned(),
+        .None => {
+            w.debounce_first_ns.insert(pair_id.clone(), now)
+            now
+        },
+    }
+    let desired = now + WATCH_DEBOUNCE_MS * 1000000u64
+    let max_due = first + WATCH_MAX_DEBOUNCE_MS * 1000000u64
+    let due = if desired > max_due { max_due } else { desired }
+    w.debounce_due_ns.insert(pair_id.clone(), due)
+}
+
+pub fn DriveWatcher.mark_pair_dirty_full(mut w: DriveWatcher, pair_id: str, now: u64) {
+    w.dirty_full.insert(pair_id.clone(), true)
+    let _ = w.dirty_rels.remove(pair_id)
+    w.schedule_debounce(pair_id, now)
+}
+
+pub fn DriveWatcher.mark_all_dirty_full(mut w: DriveWatcher, now: u64) {
+    for p in w.pairs {
+        w.mark_pair_dirty_full(p.id, now)
+    }
+}
+
+pub fn DriveWatcher.handle_overflow_roots(mut w: DriveWatcher, root_ids: Vec<u32>, now: u64) {
+    for rid in root_ids {
+        match w.root_to_pair.get_view(rid) {
+            .Some(pid) => w.mark_pair_dirty_full(pid.to_owned(), now),
+            .None => w.mark_all_dirty_full(now),
+        }
+    }
+}
+
+pub fn DriveWatcher.process_event(mut w: DriveWatcher, ev_path: str, kind: watch.Kind, now: u64) needs { std.sys.Fs } {
+    let is_delete = kind is .Delete
+    let is_dir_ev = if is_delete {
+        // A deleted path can no longer be lstat'd; treat conservatively as full reconcile.
+        true
+    } else {
+        try {
+            std.sys.Fs.lstat(ev_path)?.kind == .Dir
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+    }
+    for p in w.pairs {
+        let rel = config.rel_for_local_path(p, ev_path)
+        if rel.len() == 0u64 || config.excluded_path(p, rel) || config.drive_ignored(rel) {
+            continue
+        }
+        if w.is_self_event_suppressed(p.id, rel, ev_path, kind, now) {
+            continue
+        }
+        if is_dir_ev || is_delete {
+            w.mark_pair_dirty_full(p.id, now)
+        } else if !w.dirty_full.contains(p.id) {
+            let rmap: Map<str, bool> = match w.dirty_rels.get_view(p.id) {
+                .Some(existing) => existing.to_owned(),
+                .None => Map.new(),
+            }
+            rmap.insert(rel.clone(), true)
+            if rmap.len() > MAX_TARGETED_RELS {
+                w.mark_pair_dirty_full(p.id, now)
+            } else {
+                w.dirty_rels.insert(p.id.clone(), rmap)
+                w.schedule_debounce(p.id, now)
+            }
+        } else {
+            w.schedule_debounce(p.id, now)
+        }
+    }
+}
+
+pub fn DriveWatcher.has_ready_dirty(w: DriveWatcher, now: u64) -> bool {
+    for pid in w.debounce_due_ns.keys_view() {
+        let is_dirty = w.dirty_full.contains(pid) || w.dirty_rels.contains(pid)
+        if !is_dirty {
+            continue
+        }
+        match w.debounce_due_ns.get_view(pid) {
+            .Some(due) => {
+                if now >= due.to_owned() {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Takes only pairs whose debounce deadline has expired, preventing a noisy pair
+/// from starving or delaying other pairs.
+pub fn DriveWatcher.take_ready_dirty(mut w: DriveWatcher, now: u64) -> Map<str, DirtyBatch> {
+    let out: Map<str, DirtyBatch> = Map.new()
+    let ready_pids: Vec<str> = []
+    for pid in w.debounce_due_ns.keys_view() {
+        let is_dirty = w.dirty_full.contains(pid) || w.dirty_rels.contains(pid)
+        if !is_dirty {
+            continue
+        }
+        match w.debounce_due_ns.get_view(pid) {
+            .Some(due) => {
+                if now >= due.to_owned() {
+                    ready_pids.push(pid.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    for pid in ready_pids {
+        if w.dirty_full.contains(pid) {
+            out.insert(pid.clone(), DirtyBatch { full: true, rels: [] })
+        } else {
+            let rels: Vec<str> = []
+            match w.dirty_rels.get_view(pid) {
+                .Some(rmap) => {
+                    for r in rmap.keys_view() {
+                        rels.push(r.clone())
+                    }
+                },
+                .None => {},
+            }
+            rels.sort()
+            out.insert(pid.clone(), DirtyBatch { full: false, rels: rels })
+        }
+        let _ = w.dirty_full.remove(pid)
+        let _ = w.dirty_rels.remove(pid)
+        let _ = w.debounce_first_ns.remove(pid)
+        let _ = w.debounce_due_ns.remove(pid)
+    }
+    out
 }
 
 pub fn DriveWatcher.take_dirty(mut w: DriveWatcher) -> Map<str, DirtyBatch> {
@@ -109,7 +371,8 @@ pub fn DriveWatcher.take_dirty(mut w: DriveWatcher) -> Map<str, DirtyBatch> {
     }
     w.dirty_full = Map.new()
     w.dirty_rels = Map.new()
-    w.debounce_due_ns = 0
+    w.debounce_first_ns = Map.new()
+    w.debounce_due_ns = Map.new()
     out
 }
 
@@ -118,8 +381,10 @@ pub fn DriveWatcher.has_pending_dirty(w: DriveWatcher) -> bool {
 }
 
 /// Polls native inotify events for up to `wait_ms` milliseconds.
-/// Records exact changed relative paths (falling back to full scan on directory events or >64 paths).
-/// Returns `true` when at least one dirty pair has passed the 1500ms debounce window and is ready to sync.
+/// Drains overflow notifications and checks watch errors (forcing full reconcile on either),
+/// treats `.Delete` conservatively, caps per-pair debounce to prevent starvation, and
+/// applies path/mtime-aware suppression for sync's own writes.
+/// Returns `true` when at least one dirty pair has passed its debounce window and is ready to sync.
 pub fn DriveWatcher.poll(mut w: DriveWatcher, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let evs: Vec<watch.Event> = []
     let _ = try {
@@ -127,47 +392,32 @@ pub fn DriveWatcher.poll(mut w: DriveWatcher, wait_ms: u64) -> bool needs { std.
     } catch {
         std.sys.IoError { .. } => 0u64,
     }
-    let now = paths.now_unix_ns()
+    let now = paths.mono_ns()
+
+    // Drain inotify overflows -> force full scan for affected root/pair.
+    let ovs: Vec<watch.Overflow> = []
+    let ov_count = watch.Watch.take_overflow(mut w.inner, mut ovs)
+    if ov_count > 0u64 {
+        let rids: Vec<u32> = []
+        let oi: u64 = 0u64
+        while oi < ovs.len() {
+            rids.push(ovs[oi].root_id)
+            oi += 1u64
+        }
+        w.handle_overflow_roots(rids, now)
+    }
+
+    // Monitor inotify watch errors -> force full scan when watch error counter rises.
+    let cur_errs = watch.Watch.watch_errors(w.inner)
+    if cur_errs > w.last_watch_errors {
+        w.last_watch_errors = cur_errs
+        w.mark_all_dirty_full(now)
+    }
+
     let i: u64 = 0u64
     while i < evs.len() {
-        let ev_path = evs[i].path.clone()
-        let is_dir_ev = try {
-            std.sys.Fs.lstat(ev_path)?.kind == .Dir
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        for p in w.pairs {
-            if config.effective_engine(p) != "drive" {
-                continue
-            }
-            let rel = config.rel_for_local_path(p, ev_path)
-            if rel.len() == 0u64 || config.excluded_path(p, rel) || config.drive_ignored(rel) {
-                continue
-            }
-            let suppressed = match w.suppress_until_ns.get_view(p.id) {
-                .Some(until) => now < until,
-                .None => false,
-            }
-            if suppressed {
-                continue
-            }
-            if is_dir_ev {
-                w.dirty_full.insert(p.id.clone(), true)
-            } else if !w.dirty_full.contains(p.id) {
-                let rmap: Map<str, bool> = match w.dirty_rels.get_view(p.id) {
-                    .Some(existing) => existing.to_owned(),
-                    .None => Map.new(),
-                }
-                rmap.insert(rel.clone(), true)
-                if rmap.len() > MAX_TARGETED_RELS {
-                    w.dirty_full.insert(p.id.clone(), true)
-                } else {
-                    w.dirty_rels.insert(p.id.clone(), rmap)
-                }
-            }
-            w.debounce_due_ns = now + WATCH_DEBOUNCE_MS * 1000000
-        }
+        w.process_event(evs[i].path.clone(), evs[i].kind, now)
         i += 1u64
     }
-    (w.dirty_full.len() > 0u64 || w.dirty_rels.len() > 0u64) && w.debounce_due_ns > 0 && now >= w.debounce_due_ns
+    w.has_ready_dirty(now)
 }

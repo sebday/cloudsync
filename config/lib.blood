@@ -70,7 +70,24 @@ priv fn json_bool(v: std.json.Value, key: str) -> bool {
 
 pub fn valid_folder_name(name: str) -> bool {
     let s = name.trim()
-    s.len() > 0u64 && s != "." && s != ".." && !s.contains("/") && !s.contains("\\")
+    s.len() > 0u64 && s != "." && s != ".." && !s.contains("/") && !s.contains("\\") && !s.contains("\0")
+}
+
+/// Validates a Google Drive entry name so names containing `/` or `\0` (or `.`/`..`/empty)
+/// are never materialized as bogus local subdirectories or path traversals.
+pub fn valid_drive_entry_name(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 pub fn clean_exclude(raw: Vec<str>) -> Vec<str> {
@@ -117,7 +134,7 @@ pub fn parse_config_json(text: str) -> Config needs { std.sys.Env } fails { std.
                                 let name = json_str(p, "name").trim()
                                 let provider = json_str(p, "provider").trim()
                                 let raw_eng = std.text.lower(json_str(p, "engine").trim())
-                                let engine = if raw_eng == "drive" || raw_eng == "bisync" { raw_eng } else { "" }
+                                let engine = if raw_eng == "drive" || raw_eng.len() == 0u64 { "drive" } else { "drive" }
                                 let ex_raw: Vec<str> = []
                                 match p.get_view("exclude") {
                                     .Some(earr) => {
@@ -198,7 +215,7 @@ pub fn encode_config_json(cfg: Config) -> std.json.Value {
     o.push("intervalSec", std.json.Value.from_i64(cfg.interval_sec))
     o.push("clientId", std.json.Value.Str(cfg.client_id.clone()))
     o.push("clientSecret", std.json.Value.Str(cfg.client_secret.clone()))
-    let parr: Vec<std.json.Value> = []
+    let parr = std.buf.new<std.json.Value>()
     for p in cfg.pairs {
         let po = std.json.object()
         po.push("id", std.json.Value.Str(p.id.clone()))
@@ -212,11 +229,11 @@ pub fn encode_config_json(cfg: Config) -> std.json.Value {
             po.push("engine", std.json.Value.Str(p.engine.clone()))
         }
         if p.exclude.len() > 0u64 {
-            let ea: Vec<std.json.Value> = []
+            let ea = std.buf.new<std.json.Value>()
             for ex in p.exclude {
-                ea.push(std.json.Value.Str(ex.clone()))
+                std.buf.push(mut ea, std.json.Value.Str(ex.clone()))
             }
-            po.push("exclude", paths.json_list(ea))
+            po.push("exclude", std.json.Value.List(move ea))
         }
         if p.folder_locals.len() > 0u64 {
             let fo = std.json.object()
@@ -231,9 +248,9 @@ pub fn encode_config_json(cfg: Config) -> std.json.Value {
         if p.needs_resync {
             po.push("needsResync", std.json.Value.Bool(true))
         }
-        parr.push(po.finish())
+        std.buf.push(mut parr, po.finish())
     }
-    o.push("pairs", paths.json_list(parr))
+    o.push("pairs", std.json.Value.List(move parr))
     o.finish()
 }
 
@@ -288,8 +305,8 @@ pub fn pair_by_id(cfg: Config, pair_id: str) -> Option<Pair> {
     }
 }
 
-pub fn effective_engine(pair: Pair) -> str {
-    if pair.engine == "drive" { "drive" } else { "bisync" }
+pub fn effective_engine(_pair: Pair) -> str {
+    "drive"
 }
 
 pub fn remote_spec(pair: Pair) -> str {
@@ -742,6 +759,9 @@ pub fn read_rclone_section(conf_path: str, remote_name: str) -> Option<RcloneSec
 }
 
 pub fn write_rclone_token(conf_path: str, remote_name: str, token_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock_path = "${conf_path}.lock"
+    let lk = paths.FileLock.acquire_blocking(lock_path)?
+    defer paths.FileLock.release(move lk)
     let text = std.sys.Fs.read_text(conf_path) ?? ""
     let want = "[${remote_name}]"
     let in_sec = false
@@ -817,6 +837,9 @@ pub fn write_rclone_drive_section(
     }
     let clean_cid = sanitize_ini_value(client_id)
     let clean_csec = sanitize_ini_value(client_secret)
+    let lock_path = "${conf_path}.lock"
+    let lk = paths.FileLock.acquire_blocking(lock_path)?
+    defer paths.FileLock.release(move lk)
     let text = std.sys.Fs.read_text(conf_path) ?? ""
     let want = "[${clean_remote}]"
     let existing_token = ""

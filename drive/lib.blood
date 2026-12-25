@@ -5,7 +5,11 @@ pub const DRIVE_UPLOAD_BASE: str = "https://www.googleapis.com/upload/drive/v3"
 pub const OAUTH_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
 pub const DRIVE_FILE_FIELDS: str = "id,name,mimeType,parents,md5Checksum,size,modifiedTime,version,headRevisionId,trashed"
 pub const UPLOAD_CHUNK_BYTES: u64 = 8388608u64 // 8 MiB (multiple of 256 KiB)
+pub const UPLOAD_ALIGN_BYTES: u64 = 262144u64  // 256 KiB Google Drive resumable alignment
 pub const DOWNLOAD_BUF_BYTES: u64 = 131072u64  // 128 KiB
+priv const MAX_TOKEN_TTL_SEC: i64 = 2592000    // 30 days clamp before ns multiplication
+priv const RATE_CAP_MILLI: u64 = 16000u64      // 16 requests burst capacity
+priv const RATE_STEP_NS: u64 = 100000000u64    // 10 req/s steady-state refill (100ms per token)
 
 pub struct DriveError {
     pub status: i64,
@@ -55,7 +59,13 @@ pub struct UploadResult {
     pub local_size: i64,
     pub local_mod_ns: i64,
     pub local_inode: u64,
+    pub local_dev: u64 = 0u64,
     pub local_md5: str,
+}
+
+pub struct RateBucket {
+    pub tokens_milli: u64,
+    pub last_ns: u64,
 }
 
 pub struct TokenBox {
@@ -68,17 +78,52 @@ pub struct TokenBox {
 
 pub linear struct DriveClient {
     pub token_mu: std.sync.Shared<std.sync.Mutex<TokenBox>>,
+    pub refresh_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    pub rate_mu: std.sync.Shared<std.sync.Mutex<RateBucket>>,
+}
+
+pub linear struct DriveClientShared {
+    pub token_mu: std.sync.Shared<std.sync.Mutex<TokenBox>>,
+    pub refresh_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    pub rate_mu: std.sync.Shared<std.sync.Mutex<RateBucket>>,
 }
 
 pub fn DriveClient.close(move c: DriveClient) {
-    let DriveClient { token_mu } = move c
+    let DriveClient { token_mu, refresh_mu, rate_mu } = move c
     std.sync.Shared.release_mutex(move token_mu)
+    std.sync.Shared.release_mutex(move refresh_mu)
+    std.sync.Shared.release_mutex(move rate_mu)
 }
 
 pub fn DriveClient.share(c: DriveClient) -> DriveClient {
     DriveClient {
         token_mu: std.sync.Shared.share(c.token_mu),
+        refresh_mu: std.sync.Shared.share(c.refresh_mu),
+        rate_mu: std.sync.Shared.share(c.rate_mu),
     }
+}
+
+pub fn DriveClient.share_all(c: DriveClient) -> DriveClientShared {
+    DriveClientShared {
+        token_mu: std.sync.Shared.share(c.token_mu),
+        refresh_mu: std.sync.Shared.share(c.refresh_mu),
+        rate_mu: std.sync.Shared.share(c.rate_mu),
+    }
+}
+
+pub fn DriveClientShared.clone_client(s: DriveClientShared) -> DriveClient {
+    DriveClient {
+        token_mu: std.sync.Shared.share(s.token_mu),
+        refresh_mu: std.sync.Shared.share(s.refresh_mu),
+        rate_mu: std.sync.Shared.share(s.rate_mu),
+    }
+}
+
+pub fn DriveClientShared.close(move s: DriveClientShared) {
+    let DriveClientShared { token_mu, refresh_mu, rate_mu } = move s
+    std.sync.Shared.release_mutex(move token_mu)
+    std.sync.Shared.release_mutex(move refresh_mu)
+    std.sync.Shared.release_mutex(move rate_mu)
 }
 
 pub fn DriveClient.token_shared(c: DriveClient) -> std.sync.Shared<std.sync.Mutex<TokenBox>> {
@@ -88,6 +133,8 @@ pub fn DriveClient.token_shared(c: DriveClient) -> std.sync.Shared<std.sync.Mute
 pub fn DriveClient.from_shared(move mu: std.sync.Shared<std.sync.Mutex<TokenBox>>) -> DriveClient {
     DriveClient {
         token_mu: move mu,
+        refresh_mu: std.sync.Shared.new_mutex(false),
+        rate_mu: std.sync.Shared.new_mutex(RateBucket { tokens_milli: RATE_CAP_MILLI, last_ns: 0u64 }),
     }
 }
 
@@ -112,6 +159,8 @@ pub fn DriveClient.open(pair: config.Pair, cfg: config.Config) -> DriveClient ne
     }
     DriveClient {
         token_mu: std.sync.Shared.new_mutex(move box_val),
+        refresh_mu: std.sync.Shared.new_mutex(false),
+        rate_mu: std.sync.Shared.new_mutex(RateBucket { tokens_milli: RATE_CAP_MILLI, last_ns: 0u64 }),
     }
 }
 
@@ -194,94 +243,215 @@ priv fn body_str(bytes: [u8]) -> str {
     }
 }
 
-priv fn DriveClient.ensure_access_token(c: DriveClient, force_refresh: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { DriveError } {
-    let need_refresh = force_refresh
-    let current_tok = ""
-    let refresh_tok = ""
-    let cid = ""
-    let csec = ""
-    let remote = ""
-    let conf_path = ""
-    let now_ns = paths.now_unix_ns()
-    std.sync.Shared.with_mutex(c.token_mu, { mut tb =>
-        current_tok = tb.token.access_token.clone()
-        refresh_tok = tb.token.refresh_token.clone()
-        cid = tb.client_id.clone()
-        csec = tb.client_secret.clone()
-        remote = tb.remote.clone()
-        conf_path = tb.conf_path.clone()
-        if !need_refresh {
-            let exp_ns = paths.parse_rfc3339_ns(tb.token.expiry)
-            if current_tok.len() == 0u64 || exp_ns <= 0 || (exp_ns - now_ns) < 120000000000 {
-                need_refresh = true
+priv fn DriveClient.pace_request(c: DriveClient) needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let wait_ms: u64 = 0u64
+        let now = paths.mono_ns()
+        std.sync.Shared.with_mutex(c.rate_mu, { mut b =>
+            if b.last_ns == 0u64 {
+                b.last_ns = now
+                b.tokens_milli = RATE_CAP_MILLI
+            } else {
+                let elapsed = paths.elapsed_ns(now, b.last_ns)
+                if elapsed > 0u64 {
+                    let add = (elapsed * 1000u64) / RATE_STEP_NS
+                    if add > 0u64 {
+                        let next = b.tokens_milli + add
+                        b.tokens_milli = if next > RATE_CAP_MILLI { RATE_CAP_MILLI } else { next }
+                        b.last_ns = now
+                    }
+                }
             }
+            if b.tokens_milli >= 1000u64 {
+                b.tokens_milli -= 1000u64
+            } else {
+                let need = 1000u64 - b.tokens_milli
+                let ns_needed = (need * RATE_STEP_NS + 999u64) / 1000u64
+                wait_ms = (ns_needed + 999999u64) / 1000000u64
+                if wait_ms == 0u64 {
+                    wait_ms = 1u64
+                }
+            }
+        })
+        if wait_ms == 0u64 {
+            return
         }
-    })
-    if !need_refresh {
-        return current_tok
-    }
-    if refresh_tok.len() == 0u64 {
-        fail DriveError.msg(401, "missing refresh_token for [${remote}]")
-    }
-    let form = "grant_type=refresh_token&refresh_token="
-    form.push(paths.url_encode(refresh_tok.clone()))
-    if cid.len() > 0u64 {
-        form.push("&client_id=")
-        form.push(paths.url_encode(cid))
-    }
-    if csec.len() > 0u64 {
-        form.push("&client_secret=")
-        form.push(paths.url_encode(csec))
-    }
-    let req = try {
-        http.ClientRequest.post(OAUTH_TOKEN_URL)
-            .with_header("Content-Type", "application/x-www-form-urlencoded")?
-            .with_text_body(form)
-    } catch {
-        _ => fail DriveError.msg(0, "invalid oauth request header"),
-    }
-    let resp = try {
-        http.Client.execute(req)?
-    } catch {
-        _ => fail DriveError.msg(0, "oauth token refresh request failed"),
-    }
-    let text = body_str(resp.body)
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        fail DriveError.msg(resp.status.to_i64(), "oauth refresh ${resp.status}: ${text}")
-    }
-    let parsed = try {
-        std.json.Value.parse(text)?
-    } catch {
-        _ => fail DriveError.msg(resp.status.to_i64(), "oauth refresh invalid JSON"),
-    }
-    let new_access = json_str_val(parsed, "access_token")
-    if new_access.len() == 0u64 {
-        fail DriveError.msg(401, "oauth refresh returned empty access_token")
-    }
-    let new_type = json_str_val(parsed, "token_type")
-    let expires_in = json_i64_or_str(parsed, "expires_in")
-    let ttl_s = if expires_in > 0 { expires_in } else { 3600 }
-    let new_exp = paths.format_rfc3339_ns(paths.now_unix_ns() + ttl_s * 1000000000)
-    let encoded_tok = ""
-    std.sync.Shared.with_mutex(c.token_mu, { mut tb =>
-        tb.token.access_token = new_access.clone()
-        if new_type.len() > 0u64 {
-            tb.token.token_type = new_type.clone()
+        let _ = try {
+            std.tasks.sleep(std.time.millis(wait_ms.to_i64()))?
+            true
+        } catch {
+            _ => return,
         }
-        tb.token.expiry = new_exp.clone()
-        encoded_tok = config.encode_rclone_token(tb.token)
-    })
-    let _ = try {
-        config.write_rclone_token(conf_path, remote, encoded_tok)?
-        true
-    } catch {
-        _ => false,
+        continue
     }
-    new_access
 }
 
-priv fn backoff_sleep(attempt: u64) needs { std.tasks.Tasks } {
-    let ms: u64 = if attempt == 0u64 { 500u64 } else if attempt == 1u64 { 1000u64 } else { 2000u64 }
+priv fn token_is_fresh(tok: str, expiry: str, now_ns: i64) -> bool {
+    if tok.len() == 0u64 {
+        return false
+    }
+    let exp_ns = paths.parse_rfc3339_ns(expiry)
+    exp_ns > 0 && exp_ns > now_ns && (exp_ns - now_ns) >= 120000000000
+}
+
+priv fn DriveClient.ensure_access_token(c: DriveClient, failed_token: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { DriveError } {
+    let force_refresh = failed_token.len() > 0u64
+    let fast_tok = ""
+    let now_ns = paths.now_unix_ns()
+    if !force_refresh {
+        std.sync.Shared.with_mutex(c.token_mu, { mut tb =>
+            if token_is_fresh(tb.token.access_token, tb.token.expiry, now_ns) {
+                fast_tok = tb.token.access_token.clone()
+            }
+        })
+        if fast_tok.len() > 0u64 {
+            return fast_tok
+        }
+    }
+    // Serialize OAuth token refresh per remote so concurrent workers never stampede or race rclone.conf.
+    let result_tok = ""
+    let result_err: Option<DriveError> = .None
+    std.sync.Shared.with_mutex(c.refresh_mu, { mut _ =>
+        let r = try {
+            let current_tok = ""
+            let refresh_tok = ""
+            let cid = ""
+            let csec = ""
+            let remote = ""
+            let conf_path = ""
+            let already_fresh = false
+            let now2 = paths.now_unix_ns()
+            std.sync.Shared.with_mutex(c.token_mu, { mut tb =>
+                current_tok = tb.token.access_token.clone()
+                refresh_tok = tb.token.refresh_token.clone()
+                cid = tb.client_id.clone()
+                csec = tb.client_secret.clone()
+                remote = tb.remote.clone()
+                conf_path = tb.conf_path.clone()
+                if force_refresh {
+                    if current_tok.len() > 0u64 && current_tok != failed_token {
+                        already_fresh = true
+                    }
+                } else if token_is_fresh(current_tok, tb.token.expiry, now2) {
+                    already_fresh = true
+                }
+            })
+            if already_fresh {
+                current_tok
+            } else {
+                if refresh_tok.len() == 0u64 {
+                    fail DriveError.msg(401, "missing refresh_token for [${remote}]")
+                }
+                let form = "grant_type=refresh_token&refresh_token="
+                form.push(paths.url_encode(refresh_tok.clone()))
+                if cid.len() > 0u64 {
+                    form.push("&client_id=")
+                    form.push(paths.url_encode(cid))
+                }
+                if csec.len() > 0u64 {
+                    form.push("&client_secret=")
+                    form.push(paths.url_encode(csec))
+                }
+                let secret_form = std.crypto.Secret.new(std.bytes.of_str(form))
+                let req = try {
+                    let body_copy = std.crypto.Secret.with_bytes(secret_form, { bs => bs.to_vec() })
+                    http.ClientRequest.post(OAUTH_TOKEN_URL)
+                        .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                        .with_bytes_body(move body_copy)
+                } catch {
+                    _ => {
+                        std.crypto.Secret.wipe(move secret_form)
+                        fail DriveError.msg(0, "invalid oauth request header")
+                    },
+                }
+                std.crypto.Secret.wipe(move secret_form)
+                let resp = try {
+                    http.Client.execute(req)?
+                } catch {
+                    _ => fail DriveError.msg(0, "oauth token refresh request failed"),
+                }
+                let text = body_str(resp.body)
+                if resp.status < 200u16 || resp.status >= 300u16 {
+                    fail DriveError.msg(resp.status.to_i64(), "oauth refresh ${resp.status}: ${text}")
+                }
+                let parsed = try {
+                    std.json.Value.parse(text)?
+                } catch {
+                    _ => fail DriveError.msg(resp.status.to_i64(), "oauth refresh invalid JSON"),
+                }
+                let new_access = json_str_val(parsed, "access_token")
+                if new_access.len() == 0u64 {
+                    fail DriveError.msg(401, "oauth refresh returned empty access_token")
+                }
+                let new_type = json_str_val(parsed, "token_type")
+                let expires_in = json_i64_or_str(parsed, "expires_in")
+                let ttl_s = if expires_in <= 0 { 3600 } else if expires_in > MAX_TOKEN_TTL_SEC { MAX_TOKEN_TTL_SEC } else { expires_in }
+                let new_exp = paths.format_rfc3339_ns(paths.now_unix_ns() + ttl_s * 1000000000)
+                let encoded_tok = ""
+                std.sync.Shared.with_mutex(c.token_mu, { mut tb =>
+                    tb.token.access_token = new_access.clone()
+                    if new_type.len() > 0u64 {
+                        tb.token.token_type = new_type.clone()
+                    }
+                    tb.token.expiry = new_exp.clone()
+                    encoded_tok = config.encode_rclone_token(tb.token)
+                })
+                let _ = try {
+                    config.write_rclone_token(conf_path, remote, encoded_tok)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                new_access
+            }
+        } catch {
+            e => {
+                result_err = .Some(e)
+                ""
+            },
+        }
+        result_tok = r
+    })
+    match result_err {
+        .Some(e) => fail e,
+        .None => result_tok,
+    }
+}
+
+pub fn is_rate_limit_403(status: u16, body_text: str) -> bool {
+    if status != 403u16 {
+        return false
+    }
+    let low = std.text.lower(body_text)
+    if config.is_drive_abuse_error(low) {
+        return false
+    }
+    low.contains("ratelimitexceeded")
+        || low.contains("userratelimitexceeded")
+        || low.contains("sharingratelimitexceeded")
+        || low.contains("quotaexceeded")
+        || low.contains("backenderror")
+}
+
+priv fn compute_retry_delay_ms(attempt: u64, retry_after_secs: Option<u64>, seed: u64) -> u64 {
+    let shift = if attempt > 5u64 { 5u64 } else { attempt }
+    let base: u64 = 500u64 << shift
+    let capped_base = if base > 16000u64 { 16000u64 } else { base }
+    let jitter_span = (capped_base / 2u64) + 1u64
+    let jitter = (seed ^ (attempt * 2654435761u64)) % jitter_span
+    let delay = capped_base + jitter
+    match retry_after_secs {
+        .Some(secs) => {
+            let clamped_s = if secs > 60u64 { 60u64 } else { secs }
+            let ra_ms = clamped_s * 1000u64
+            if ra_ms > delay { ra_ms + (jitter % 500u64) } else { delay }
+        },
+        .None => delay,
+    }
+}
+
+priv fn retry_backoff_sleep(attempt: u64, retry_after_secs: Option<u64>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let ms = compute_retry_delay_ms(attempt, retry_after_secs, paths.mono_ns())
     let _ = try {
         std.tasks.sleep(std.time.millis(ms.to_i64()))?
         true
@@ -325,12 +495,14 @@ priv fn DriveClient.do_json(c: DriveClient, method: http.Method, url: str, json_
         bi += 1u64
     }
     let ctype = if body_bytes.len() > 0u64 { "application/json; charset=UTF-8" } else { "" }
-    let force_refresh = false
+    let failed_tok = ""
+    let refreshed_401 = false
     let attempt: u64 = 0u64
     loop {
-        let tok = c.ensure_access_token(force_refresh)?
-        force_refresh = false
-        let req = build_req(method, url, tok, ctype, "", "", body_bytes.clone(), false)?
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let req = build_req(method, url, tok.clone(), ctype, "", "", body_bytes.clone(), false)?
         let res = try {
             Option.Some(http.Client.execute(req)?)
         } catch {
@@ -338,25 +510,26 @@ priv fn DriveClient.do_json(c: DriveClient, method: http.Method, url: str, json_
         }
         match res {
             .None => {
-                if attempt < 3u64 {
-                    backoff_sleep(attempt)
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
                     attempt += 1u64
                     continue
                 }
                 fail DriveError.msg(0, "drive HTTP transport error on ${url}")
             },
             .Some(resp) => {
-                if resp.status == 401u16 && attempt == 0u64 {
-                    force_refresh = true
-                    attempt += 1u64
-                    continue
-                }
-                if (resp.status == 429u16 || resp.status >= 500u16) && attempt < 3u64 {
-                    backoff_sleep(attempt)
-                    attempt += 1u64
+                if resp.status == 401u16 && !refreshed_401 {
+                    failed_tok = tok
+                    refreshed_401 = true
                     continue
                 }
                 let text = body_str(resp.body)
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 4u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
+                    attempt += 1u64
+                    continue
+                }
                 if resp.status < 200u16 || resp.status >= 300u16 {
                     fail DriveError.msg(resp.status.to_i64(), "drive API ${resp.status}: ${text}")
                 }
@@ -555,8 +728,7 @@ pub fn DriveClient.create_folder(c: DriveClient, name: str, parent_id: str) -> D
     o.push("name", std.json.Value.Str(name.clone()))
     o.push("mimeType", std.json.Value.Str(config.DRIVE_FOLDER_MIME))
     if parent_id.len() > 0u64 {
-        let pvec: Vec<std.json.Value> = [std.json.Value.Str(parent_id.clone())]
-        o.push("parents", paths.json_list(pvec))
+        o.push("parents", std.json.Value.List(std.buf.one(std.json.Value.Str(parent_id.clone()))))
     }
     let url = "${DRIVE_API_BASE}/files?fields="
     url.push(paths.url_encode(DRIVE_FILE_FIELDS))
@@ -606,12 +778,14 @@ pub fn DriveClient.download_to_tmp(
     let url = "${DRIVE_API_BASE}/files/"
     url.push(paths.url_encode(file_id))
     url.push("?alt=media")
-    let force_refresh = false
+    let failed_tok = ""
+    let refreshed_401 = false
     let attempt: u64 = 0u64
     loop {
-        let tok = c.ensure_access_token(force_refresh)?
-        force_refresh = false
-        let req = build_req(http.Method.Get, url, tok, "", "", "", [], true)?
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let req = build_req(http.Method.Get, url, tok.clone(), "", "", "", [], true)?
         let opened_opt = try {
             Option.Some(http.Client.open(req)?)
         } catch {
@@ -619,28 +793,29 @@ pub fn DriveClient.download_to_tmp(
         }
         match opened_opt {
             .None => {
-                if attempt < 3u64 {
-                    backoff_sleep(attempt)
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
                     attempt += 1u64
                     continue
                 }
                 fail DriveError.msg(0, "drive download open failed for ${file_id}")
             },
             .Some(opened) => {
+                let ra_opt = opened.retry_after_secs()
                 let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
                 let total = match headers.get("content-length") {
                     .Some(cl) => try { std.num.parse_i64(cl.trim())? } catch { _ => expected_size },
                     .None => expected_size,
                 }
-                if status == 401u16 && attempt == 0u64 {
+                if status == 401u16 && !refreshed_401 {
                     let _ = try { http.Client.close_body(move body)?; true } catch { _ => false }
-                    force_refresh = true
-                    attempt += 1u64
+                    failed_tok = tok
+                    refreshed_401 = true
                     continue
                 }
-                if (status == 429u16 || status >= 500u16) && attempt < 3u64 {
+                if (status == 429u16 || status >= 500u16) && attempt < 4u64 {
                     let _ = try { http.Client.close_body(move body)?; true } catch { _ => false }
-                    backoff_sleep(attempt)
+                    retry_backoff_sleep(attempt, ra_opt)
                     attempt += 1u64
                     continue
                 }
@@ -669,22 +844,28 @@ pub fn DriveClient.download_to_tmp(
                     }
                     let _ = try { http.Client.close_body(move body)?; true } catch { _ => false }
                     let err_txt = body_str(err_buf)
+                    if is_rate_limit_403(status, err_txt) && attempt < 4u64 {
+                        retry_backoff_sleep(attempt, ra_opt)
+                        attempt += 1u64
+                        continue
+                    }
                     fail DriveError.msg(status.to_i64(), "drive API ${status}: ${err_txt}")
                 }
+                // Create temp file with O_CREAT|O_EXCL (never follows symlinks) and 0600 mode.
                 let fd_opt = try {
-                    Option.Some(std.sys.Fs.open(tmp_path, .Truncate)?)
+                    Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 384u32)?)
                 } catch {
                     _ => Option<std.os.Fd>.None,
                 }
                 match fd_opt {
                     .None => {
                         let _ = try { http.Client.close_body(move body)?; true } catch { _ => false }
-                        fail DriveError.msg(0, "cannot create temp file ${tmp_path}")
+                        fail DriveError.msg(0, "cannot create unique temp file ${tmp_path}")
                     },
                     .Some(fd) => {
                         let hasher = paths.Md5Hasher.new()
                         let done: i64 = 0
-                        let last_report = paths.now_unix_ns()
+                        let last_report = paths.mono_ns()
                         let io_err = ""
                         on_progress(0, total)
                         loop {
@@ -712,8 +893,8 @@ pub fn DriveClient.download_to_tmp(
                                         }
                                         hasher.update(ch.data)
                                         done += ch.data.len().to_i64()
-                                        let now = paths.now_unix_ns()
-                                        if now - last_report >= 250000000 {
+                                        let now = paths.mono_ns()
+                                        if paths.elapsed_ns(now, last_report) >= 250000000u64 {
                                             on_progress(done, total)
                                             last_report = now
                                         }
@@ -723,6 +904,17 @@ pub fn DriveClient.download_to_tmp(
                                     }
                                     continue
                                 },
+                            }
+                        }
+                        if io_err.len() == 0u64 {
+                            let synced = try {
+                                std.sys.Fs.sync(fd, .Ordered)?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if !synced {
+                                io_err = "fsync failed on ${tmp_path}"
                             }
                         }
                         std.sys.Fs.close_quiet(move fd)
@@ -738,6 +930,160 @@ pub fn DriveClient.download_to_tmp(
                 }
             },
         }
+    }
+}
+
+priv enum ProbeOutcome {
+    ResumeAt { committed: u64 },
+    Complete { body: str },
+}
+
+pub fn parse_range_committed(hdr: str) -> Option<u64> {
+    let s = hdr.trim()
+    if s.len() == 0u64 {
+        return .None
+    }
+    let eq = try { s.find("=")? } catch { std.NotFound => 0u64 }
+    let tail = if eq > 0u64 { s[eq + 1u64..s.len()].trim() } else { s }
+    let dash = try { tail.find("-")? } catch { std.NotFound => return .None }
+    let end_s = tail[dash + 1u64..tail.len()].trim()
+    if end_s.len() == 0u64 {
+        return .None
+    }
+    let end_val = try {
+        std.num.parse_u64(end_s)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(end_val + 1u64)
+}
+
+priv fn DriveClient.probe_upload_offset(
+    c: DriveClient,
+    session_url: str,
+    total_i64: i64,
+) -> ProbeOutcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { DriveError } {
+    let range = "bytes */"
+    std.text.push_i64(mut range, total_i64)
+    let failed_tok = ""
+    let refreshed_401 = false
+    let attempt: u64 = 0u64
+    loop {
+        c.pace_request()
+        let tok = c.ensure_access_token(failed_tok)?
+        failed_tok = ""
+        let req = build_req(http.Method.Put, session_url, tok.clone(), "", "Content-Range", range, [], false)?
+        let res = try {
+            Option.Some(http.Client.execute(req)?)
+        } catch {
+            _ => Option<http.ClientResponse>.None,
+        }
+        match res {
+            .None => {
+                if attempt < 3u64 {
+                    retry_backoff_sleep(attempt, .None)
+                    attempt += 1u64
+                    continue
+                }
+                fail DriveError.msg(0, "upload resume probe transport error")
+            },
+            .Some(resp) => {
+                if resp.status == 401u16 && !refreshed_401 {
+                    failed_tok = tok
+                    refreshed_401 = true
+                    continue
+                }
+                if resp.status == 308u16 {
+                    let committed = match resp.headers.get("range") {
+                        .Some(rh) => parse_range_committed(rh) ?? 0u64,
+                        .None => 0u64,
+                    }
+                    return ProbeOutcome.ResumeAt { committed: committed }
+                }
+                let text = body_str(resp.body)
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    return ProbeOutcome.Complete { body: text }
+                }
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 3u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
+                    attempt += 1u64
+                    continue
+                }
+                fail DriveError.msg(resp.status.to_i64(), "upload resume probe ${resp.status}: ${text}")
+            },
+        }
+    }
+}
+
+priv fn read_exact_chunk(
+    fd: std.os.Fd,
+    start_off: u64,
+    want: u64,
+    local_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { DriveError } {
+    let out: Vec<u8> = Vec.with_capacity(want)
+    let rbuf = std.bytes.Bytes.with_capacity(if want > 262144u64 { 262144u64 } else if want > 0u64 { want } else { 1u64 })
+    let got: u64 = 0u64
+    while got < want {
+        rbuf.clear()
+        let need = want - got
+        let step = if need > 262144u64 { 262144u64 } else { need }
+        let n = try {
+            std.sys.Fs.read_at(fd, start_off + got, step, mut rbuf)?
+        } catch {
+            e => fail DriveError.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
+        }
+        if n == 0u64 {
+            fail DriveError.msg(0, "unexpected EOF (file shrank during upload) on ${local_path}")
+        }
+        let view_b = rbuf.view_of()
+        let k: u64 = 0u64
+        while k < n {
+            out.push(view_b[k])
+            k += 1u64
+        }
+        got += n
+    }
+    out
+}
+
+priv fn finalize_chunked_response(
+    text: str,
+    status: i64,
+    local_path: str,
+    total_i64: i64,
+    pre_st: std.sys.Stat,
+    fd: std.os.Fd,
+    local_md5: str,
+) -> UploadResult needs { std.sys.Fs } fails { DriveError } {
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail DriveError.msg(status, "invalid upload JSON response"),
+    }
+    let rf = parse_drive_file(parsed)
+    if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(local_md5, rf.md5) {
+        fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${local_md5} != remote ${rf.md5}")
+    }
+    if rf.size > 0 && rf.size != total_i64 {
+        fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+    }
+    let post_st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail DriveError.msg(0, "post-upload fstat failed on ${local_path}: ${e.kind.message()}"),
+    }
+    if !stat_matches_pre(pre_st, post_st) {
+        fail DriveError.msg(0, "local file changed during chunked upload: ${local_path}")
+    }
+    UploadResult {
+        file: rf,
+        local_size: total_i64,
+        local_mod_ns: pre_st.modified.ns,
+        local_inode: pre_st.inode,
+        local_dev: pre_st.dev,
+        local_md5: local_md5.clone(),
     }
 }
 
@@ -839,8 +1185,7 @@ pub fn DriveClient.upload_resumable_chunked(
     if !is_update {
         meta.push("name", std.json.Value.Str(name.clone()))
         if parent_id.len() > 0u64 {
-            let pvec: Vec<std.json.Value> = [std.json.Value.Str(parent_id.clone())]
-            meta.push("parents", paths.json_list(pvec))
+            meta.push("parents", std.json.Value.List(std.buf.one(std.json.Value.Str(parent_id.clone()))))
         }
     }
     if eff_mod_ns > 0 {
@@ -868,12 +1213,14 @@ pub fn DriveClient.upload_resumable_chunked(
     let len_str = ""
     std.text.push_i64(mut len_str, total_i64)
     let session_url = ""
-    let force_refresh = false
+    let init_failed_tok = ""
+    let init_refreshed_401 = false
     let attempt: u64 = 0u64
     loop {
-        let tok = c.ensure_access_token(force_refresh)?
-        force_refresh = false
-        let req = build_req(init_method, init_url, tok, "application/json; charset=UTF-8", "X-Upload-Content-Length", len_str, meta_bytes.clone(), false)?
+        c.pace_request()
+        let tok = c.ensure_access_token(init_failed_tok)?
+        init_failed_tok = ""
+        let req = build_req(init_method, init_url, tok.clone(), "application/json; charset=UTF-8", "X-Upload-Content-Length", len_str, meta_bytes.clone(), false)?
         let res = try {
             Option.Some(http.Client.execute(req)?)
         } catch {
@@ -881,26 +1228,28 @@ pub fn DriveClient.upload_resumable_chunked(
         }
         match res {
             .None => {
-                if attempt < 3u64 {
-                    backoff_sleep(attempt)
+                if attempt < 4u64 {
+                    retry_backoff_sleep(attempt, .None)
                     attempt += 1u64
                     continue
                 }
                 fail DriveError.msg(0, "resumable upload init transport error")
             },
             .Some(resp) => {
-                if resp.status == 401u16 && attempt == 0u64 {
-                    force_refresh = true
-                    attempt += 1u64
+                if resp.status == 401u16 && !init_refreshed_401 {
+                    init_failed_tok = tok
+                    init_refreshed_401 = true
                     continue
                 }
-                if (resp.status == 429u16 || resp.status >= 500u16) && attempt < 3u64 {
-                    backoff_sleep(attempt)
+                let text = body_str(resp.body)
+                let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                if retryable && attempt < 4u64 {
+                    retry_backoff_sleep(attempt, resp.retry_after_secs())
                     attempt += 1u64
                     continue
                 }
                 if resp.status < 200u16 || resp.status >= 300u16 {
-                    fail DriveError.msg(resp.status.to_i64(), "resumable init ${resp.status}: ${body_str(resp.body)}")
+                    fail DriveError.msg(resp.status.to_i64(), "resumable init ${resp.status}: ${text}")
                 }
                 session_url = resp.headers.get("location") ?? ""
                 if session_url.len() == 0u64 {
@@ -911,153 +1260,256 @@ pub fn DriveClient.upload_resumable_chunked(
         }
     }
     on_progress(0, total_i64)
-    // 0-byte upload: single empty PUT.
+    // 0-byte upload: single empty PUT with retry + 401 refresh.
     if total_u64 == 0u64 {
-        let tok = c.ensure_access_token(false)?
-        let req = build_req(http.Method.Put, session_url, tok, "", "", "", [], true)?
-        let resp = try {
-            http.Client.execute(req)?
-        } catch {
-            _err => fail DriveError.msg(0, "0-byte upload PUT failed"),
-        }
-        let text = body_str(resp.body)
-        if resp.status < 200u16 || resp.status >= 300u16 {
-            fail DriveError.msg(resp.status.to_i64(), "0-byte upload ${resp.status}: ${text}")
-        }
-        let parsed = try {
-            std.json.Value.parse(text)?
-        } catch {
-            std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
-        }
-        let rf = parse_drive_file(parsed)
-        if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
-            fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
-        }
-        return UploadResult {
-            file: rf,
-            local_size: 0,
-            local_mod_ns: pre_st.modified.ns,
-            local_inode: pre_st.inode,
-            local_md5: inline_md5,
+        let z_failed_tok = ""
+        let z_refreshed_401 = false
+        let z_attempt: u64 = 0u64
+        loop {
+            c.pace_request()
+            let tok = c.ensure_access_token(z_failed_tok)?
+            z_failed_tok = ""
+            let req = build_req(http.Method.Put, session_url, tok.clone(), "", "", "", [], true)?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
+            } catch {
+                _err => Option<http.ClientResponse>.None,
+            }
+            match res {
+                .None => {
+                    if z_attempt < 4u64 {
+                        retry_backoff_sleep(z_attempt, .None)
+                        z_attempt += 1u64
+                        continue
+                    }
+                    fail DriveError.msg(0, "0-byte upload PUT failed")
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !z_refreshed_401 {
+                        z_failed_tok = tok
+                        z_refreshed_401 = true
+                        continue
+                    }
+                    let text = body_str(resp.body)
+                    let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                    if retryable && z_attempt < 4u64 {
+                        retry_backoff_sleep(z_attempt, resp.retry_after_secs())
+                        z_attempt += 1u64
+                        continue
+                    }
+                    if resp.status < 200u16 || resp.status >= 300u16 {
+                        fail DriveError.msg(resp.status.to_i64(), "0-byte upload ${resp.status}: ${text}")
+                    }
+                    let parsed = try {
+                        std.json.Value.parse(text)?
+                    } catch {
+                        std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                    }
+                    let rf = parse_drive_file(parsed)
+                    if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
+                        fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+                    }
+                    return UploadResult {
+                        file: rf,
+                        local_size: 0,
+                        local_mod_ns: pre_st.modified.ns,
+                        local_inode: pre_st.inode,
+                        local_dev: pre_st.dev,
+                        local_md5: inline_md5,
+                    }
+                },
+            }
         }
     }
-    // Single-shot upload from the pre-read snapshot for files <= chunk_bytes (zero TOCTOU).
+    // Single-shot upload from the pre-read snapshot for files <= chunk_bytes (zero TOCTOU) with retry + 401 refresh.
     if use_inline {
         let range = "bytes 0-"
         std.text.push_i64(mut range, total_i64 - 1)
         range.push("/")
         std.text.push_i64(mut range, total_i64)
-        let tok = c.ensure_access_token(false)?
-        let req = build_req(http.Method.Put, session_url, tok, "", "Content-Range", range, move inline_buf, true)?
-        let resp = try {
-            http.Client.execute(req)?
-        } catch {
-            _err => fail DriveError.msg(0, "inline upload PUT failed"),
-        }
-        on_progress(total_i64, total_i64)
-        let text = body_str(resp.body)
-        if resp.status >= 200u16 && resp.status < 300u16 {
-            let parsed = try {
-                std.json.Value.parse(text)?
+        let in_failed_tok = ""
+        let in_refreshed_401 = false
+        let in_attempt: u64 = 0u64
+        loop {
+            c.pace_request()
+            let tok = c.ensure_access_token(in_failed_tok)?
+            in_failed_tok = ""
+            let req = build_req(http.Method.Put, session_url, tok.clone(), "", "Content-Range", range, inline_buf.clone(), true)?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
             } catch {
-                std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                _err => Option<http.ClientResponse>.None,
             }
-            let rf = parse_drive_file(parsed)
-            if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
-                fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
-            }
-            if rf.size > 0 && rf.size != total_i64 {
-                fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
-            }
-            return UploadResult {
-                file: rf,
-                local_size: total_i64,
-                local_mod_ns: pre_st.modified.ns,
-                local_inode: pre_st.inode,
-                local_md5: inline_md5,
+            match res {
+                .None => {
+                    if in_attempt < 4u64 {
+                        retry_backoff_sleep(in_attempt, .None)
+                        in_attempt += 1u64
+                        continue
+                    }
+                    fail DriveError.msg(0, "inline upload PUT failed")
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !in_refreshed_401 {
+                        in_failed_tok = tok
+                        in_refreshed_401 = true
+                        continue
+                    }
+                    let text = body_str(resp.body)
+                    let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                    if retryable && in_attempt < 4u64 {
+                        retry_backoff_sleep(in_attempt, resp.retry_after_secs())
+                        in_attempt += 1u64
+                        continue
+                    }
+                    on_progress(total_i64, total_i64)
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        let parsed = try {
+                            std.json.Value.parse(text)?
+                        } catch {
+                            std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
+                        }
+                        let rf = parse_drive_file(parsed)
+                        if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(inline_md5, rf.md5) {
+                            fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${inline_md5} != remote ${rf.md5}")
+                        }
+                        if rf.size > 0 && rf.size != total_i64 {
+                            fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
+                        }
+                        return UploadResult {
+                            file: rf,
+                            local_size: total_i64,
+                            local_mod_ns: pre_st.modified.ns,
+                            local_inode: pre_st.inode,
+                            local_dev: pre_st.dev,
+                            local_md5: inline_md5,
+                        }
+                    }
+                    fail DriveError.msg(resp.status.to_i64(), "upload inline ${resp.status}: ${text}")
+                },
             }
         }
-        fail DriveError.msg(resp.status.to_i64(), "upload inline ${resp.status}: ${text}")
     }
-    // Multi-chunk streaming upload from the already-opened fd with streaming MD5 + post-upload fstat verification.
+    // Multi-chunk streaming upload from the already-opened fd with exact-length chunk reads,
+    // 401 refresh, Retry-After + jitter backoff, Content-Range: bytes */total resume probe,
+    // streaming MD5 over committed bytes only, and post-upload fstat verification.
     let hasher = paths.Md5Hasher.new()
     let offset: u64 = 0u64
-    let buf = std.bytes.Bytes.with_capacity(eff_chunk)
     loop {
-        buf.clear()
         let remain = total_u64 - offset
         let want = if remain > eff_chunk { eff_chunk } else { remain }
-        let n = try {
-            std.sys.Fs.read_at(fd, offset, want, mut buf)?
-        } catch {
-            e => fail DriveError.msg(0, "read_at failed on ${local_path}: ${e.kind.message()}"),
-        }
-        if n == 0u64 {
-            fail DriveError.msg(0, "unexpected EOF (file shrank during upload) on ${local_path}")
-        }
-        let view_b = buf.view_of()
-        hasher.update(view_b)
-        let chunk_vec: Vec<u8> = Vec.with_capacity(n)
-        let k: u64 = 0u64
-        while k < n {
-            chunk_vec.push(view_b[k])
-            k += 1u64
-        }
+        let chunk_vec = read_exact_chunk(fd, offset, want, local_path)?
         let range = "bytes "
         std.text.push_i64(mut range, offset.to_i64())
         range.push("-")
-        std.text.push_i64(mut range, (offset + n - 1u64).to_i64())
+        std.text.push_i64(mut range, (offset + want - 1u64).to_i64())
         range.push("/")
         std.text.push_i64(mut range, total_i64)
-        let tok = c.ensure_access_token(false)?
-        let req = build_req(http.Method.Put, session_url, tok, "", "Content-Range", range, move chunk_vec, true)?
-        let resp = try {
-            http.Client.execute(req)?
-        } catch {
-            _err => fail DriveError.msg(0, "upload chunk PUT failed at offset ${offset}"),
-        }
-        offset += n
-        on_progress(offset.to_i64(), total_i64)
-        if resp.status == 308u16 {
-            if offset >= total_u64 {
-                fail DriveError.msg(308, "upload returned 308 after final byte")
+
+        let ch_failed_tok = ""
+        let ch_refreshed_401 = false
+        let ch_attempt: u64 = 0u64
+        let advance_outer = false
+        loop {
+            c.pace_request()
+            let tok = c.ensure_access_token(ch_failed_tok)?
+            ch_failed_tok = ""
+            let req = build_req(http.Method.Put, session_url, tok.clone(), "", "Content-Range", range, chunk_vec.clone(), true)?
+            let res = try {
+                Option.Some(http.Client.execute(req)?)
+            } catch {
+                _err => Option<http.ClientResponse>.None,
             }
+            let need_probe = false
+            let ra_opt: Option<u64> = .None
+            match res {
+                .None => {
+                    if ch_attempt < 4u64 {
+                        need_probe = true
+                    } else {
+                        fail DriveError.msg(0, "upload chunk PUT failed at offset ${offset}")
+                    }
+                },
+                .Some(resp) => {
+                    if resp.status == 401u16 && !ch_refreshed_401 {
+                        ch_failed_tok = tok
+                        ch_refreshed_401 = true
+                        continue
+                    }
+                    if resp.status == 308u16 {
+                        hasher.update(chunk_vec)
+                        offset += want
+                        on_progress(offset.to_i64(), total_i64)
+                        if offset >= total_u64 {
+                            fail DriveError.msg(308, "upload returned 308 after final byte")
+                        }
+                        advance_outer = true
+                        break
+                    }
+                    let text = body_str(resp.body)
+                    if resp.status >= 200u16 && resp.status < 300u16 {
+                        hasher.update(chunk_vec)
+                        offset += want
+                        on_progress(offset.to_i64(), total_i64)
+                        if offset != total_u64 {
+                            fail DriveError.msg(resp.status.to_i64(), "upload completed prematurely at ${offset}/${total_u64} on ${local_path}")
+                        }
+                        let local_md5 = paths.hex_lower(hasher.finish())
+                        return finalize_chunked_response(text, resp.status.to_i64(), local_path, total_i64, pre_st, fd, local_md5)?
+                    }
+                    let retryable = resp.status == 429u16 || resp.status >= 500u16 || is_rate_limit_403(resp.status, text)
+                    if retryable && ch_attempt < 4u64 {
+                        need_probe = true
+                        ra_opt = resp.retry_after_secs()
+                    } else {
+                        fail DriveError.msg(resp.status.to_i64(), "upload chunk ${resp.status}: ${text}")
+                    }
+                },
+            }
+            if need_probe {
+                retry_backoff_sleep(ch_attempt, ra_opt)
+                ch_attempt += 1u64
+                match c.probe_upload_offset(session_url, total_i64)? {
+                    .Complete { body } => {
+                        if offset + want != total_u64 {
+                            fail DriveError.msg(200, "upload probe completed prematurely at ${offset + want}/${total_u64} on ${local_path}")
+                        }
+                        hasher.update(chunk_vec)
+                        offset = total_u64
+                        on_progress(total_i64, total_i64)
+                        let local_md5 = paths.hex_lower(hasher.finish())
+                        return finalize_chunked_response(body, 200, local_path, total_i64, pre_st, fd, local_md5)?
+                    },
+                    .ResumeAt { committed } => {
+                        if committed == offset {
+                            continue
+                        } else if committed > offset && committed <= offset + want {
+                            let accepted = committed - offset
+                            let partial: Vec<u8> = Vec.with_capacity(accepted)
+                            let pi: u64 = 0u64
+                            while pi < accepted {
+                                partial.push(chunk_vec[pi])
+                                pi += 1u64
+                            }
+                            hasher.update(partial)
+                            offset = committed
+                            on_progress(offset.to_i64(), total_i64)
+                            if offset >= total_u64 {
+                                fail DriveError.msg(308, "upload probe reached EOF without 200 on ${local_path}")
+                            }
+                            advance_outer = true
+                            break
+                        } else {
+                            fail DriveError.msg(0, "upload resume probe offset ${committed} out of expected range [${offset}..${offset + want}]")
+                        }
+                    },
+                }
+            }
+        }
+        if advance_outer {
             continue
         }
-        let text = body_str(resp.body)
-        if resp.status >= 200u16 && resp.status < 300u16 {
-            if offset != total_u64 {
-                fail DriveError.msg(resp.status.to_i64(), "upload completed prematurely at ${offset}/${total_u64} on ${local_path}")
-            }
-            let parsed = try {
-                std.json.Value.parse(text)?
-            } catch {
-                std.json.Bad { .. } => fail DriveError.msg(resp.status.to_i64(), "invalid upload JSON response"),
-            }
-            let rf = parse_drive_file(parsed)
-            let local_md5 = paths.hex_lower(hasher.finish())
-            if rf.md5.len() > 0u64 && !paths.eq_ascii_ci(local_md5, rf.md5) {
-                fail DriveError.msg(0, "upload MD5 mismatch on ${local_path}: local ${local_md5} != remote ${rf.md5}")
-            }
-            if rf.size > 0 && rf.size != total_i64 {
-                fail DriveError.msg(0, "upload size mismatch on ${local_path}: local ${total_i64} != remote ${rf.size}")
-            }
-            let post_st = try {
-                std.sys.Fs.stat_fd(fd)?
-            } catch {
-                e => fail DriveError.msg(0, "post-upload fstat failed on ${local_path}: ${e.kind.message()}"),
-            }
-            if !stat_matches_pre(pre_st, post_st) {
-                fail DriveError.msg(0, "local file changed during chunked upload: ${local_path}")
-            }
-            return UploadResult {
-                file: rf,
-                local_size: total_i64,
-                local_mod_ns: pre_st.modified.ns,
-                local_inode: pre_st.inode,
-                local_md5: local_md5,
-            }
-        }
-        fail DriveError.msg(resp.status.to_i64(), "upload chunk ${resp.status}: ${text}")
+        break
     }
+    fail DriveError.msg(0, "chunked upload loop exited unexpectedly on ${local_path}")
 }

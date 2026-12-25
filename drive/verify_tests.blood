@@ -13,9 +13,7 @@ priv fn make_stub_client() -> DriveClient {
             expiry: "2100-01-01T00:00:00Z",
         },
     }
-    DriveClient {
-        token_mu: std.sync.Shared.new_mutex(tb),
-    }
+    DriveClient.from_shared(std.sync.Shared.new_mutex(tb))
 }
 
 test "hermetic DriveClient: about, streaming download MD5, and TOCTOU-safe inline upload over http.Client.Stub + MemFs" {

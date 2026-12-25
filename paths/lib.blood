@@ -64,6 +64,14 @@ pub fn pid_file() -> str needs { std.sys.Env } {
     std.path.join(state_dir(), "evosyncd.pid")
 }
 
+pub fn lock_file() -> str needs { std.sys.Env } {
+    std.path.join(state_dir(), "evosync.lock")
+}
+
+pub fn rclone_lock_file() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "rclone.conf.lock")
+}
+
 pub fn daemon_out_file() -> str needs { std.sys.Env } {
     std.path.join(state_dir(), "daemon.out")
 }
@@ -155,24 +163,6 @@ pub fn which_rclone() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
-    let encoded = "["
-    let i: u64 = 0u64
-    while i < items.len() {
-        if i > 0u64 {
-            encoded.push(",")
-        }
-        encoded.push(items[i].encode())
-        i += 1u64
-    }
-    encoded.push("]")
-    try {
-        std.json.Value.parse(encoded)?
-    } catch {
-        _ => std.json.Value.Null,
-    }
-}
-
 pub fn json_obj_keys(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     match v {
@@ -246,7 +236,93 @@ pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     }
 }
 
-priv fn open_temp_file_0600(parent: str, base: str, target_path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub linear struct FileLock {
+    fd: std.os.Fd,
+}
+
+pub fn FileLock.try_acquire(path: str) -> Option<FileLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound => "",
+    }
+    if parent.len() > 0u64 {
+        ensure_private_dir(parent)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 384u32)?
+    let locked = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        e => {
+            if e.kind is .WouldBlock {
+                false
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        },
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(FileLock { fd: move fd })
+}
+
+pub fn FileLock.acquire_blocking(path: str) -> FileLock needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound => "",
+    }
+    if parent.len() > 0u64 {
+        ensure_private_dir(parent)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 384u32)?
+    try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    FileLock { fd: move fd }
+}
+
+pub fn FileLock.release(move l: FileLock) needs { std.sys.Fs } {
+    let FileLock { fd } = move l
+    let _ = try {
+        std.sys.Fs.lock(fd, .Unlock)?
+        true
+    } catch {
+        _ => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn set_mode_0600(path: str) needs { std.sys.Fs } {
+    let fd_opt = try {
+        Option.Some(std.sys.Fs.open(path, .ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.os.Fd>.None,
+    }
+    match move fd_opt {
+        .Some(fd) => {
+            let _ = try {
+                std.sys.set_file_mode(fd, 384u32)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .None => {},
+    }
+}
+
+pub fn open_temp_file_0600(parent: str, base: str, target_path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     let (pid, seed) = std.sys.Fs.temp_seed(base)
     let attempt: u64 = 0u64
     while attempt < 64u64 {
@@ -346,8 +422,11 @@ pub fn now_unix_ns() -> i64 needs { std.sys.Clock } {
 }
 
 pub fn mono_ns() -> u64 needs { std.sys.Clock } {
-    let w = std.sys.Clock.wall().ns
-    if w > 0 { w.to_u64() } else { 0u64 }
+    std.sys.Clock.now()
+}
+
+pub fn elapsed_ns(now: u64, prev: u64) -> u64 {
+    if now >= prev { now - prev } else { 0u64 }
 }
 
 pub fn clean_rel(raw: str) -> str {
@@ -475,24 +554,8 @@ pub fn glob_escape(name: str) -> str {
 }
 
 pub fn url_encode(s: str) -> str {
-    let hex = "0123456789ABCDEF"
     let out = ""
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        let safe = (b >= 65u8 && b <= 90u8)
-            || (b >= 97u8 && b <= 122u8)
-            || (b >= 48u8 && b <= 57u8)
-            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
-        if safe {
-            out.push_byte(b)
-        } else {
-            out.push_byte(37u8)
-            out.push_byte(hex.byte(((b >> 4u8) & 0xfu8).to_u64()))
-            out.push_byte(hex.byte((b & 0xfu8).to_u64()))
-        }
-        i += 1u64
-    }
+    std.url.encode_component(mut out, s)
     out
 }
 
@@ -585,35 +648,6 @@ pub fn daemon_pid() -> i64 needs { std.sys.Env, std.sys.Fs } {
         std.Malformed { .. } => 0,
         std.Overflow { .. } => 0,
     }
-}
-
-pub fn bisync_running() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let rconf = rclone_config_file()
-    let entries = try {
-        std.sys.Fs.list("/proc")?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    for e in entries {
-        if !(e.kind is .Dir) || e.name.len() == 0u64 {
-            continue
-        }
-        let first = e.name.byte(0u64)
-        if first < 48u8 || first > 57u8 {
-            continue
-        }
-        let pid = try {
-            std.num.parse_i64(e.name)?
-        } catch {
-            std.Malformed { .. } => continue,
-            std.Overflow { .. } => continue,
-        }
-        let cmd = proc_cmdline(pid)
-        if cmd.contains("rclone") && cmd.contains(" bisync ") && cmd.contains(rconf) {
-            return true
-        }
-    }
-    false
 }
 
 pub fn set_file_mtime_ns(path: str, mod_ns: i64) needs { std.sys.Fs } {
