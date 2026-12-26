@@ -335,7 +335,7 @@ priv fn cmd_status() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.
     } catch {
         _ => {
             print_out(empty_status_json("failed to load config").encode())
-            return 0u8
+            return 1u8
         },
     }
     let alive = paths.daemon_running()
